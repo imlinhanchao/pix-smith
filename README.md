@@ -11,8 +11,11 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-8b8cff)](docs/MCP.md)
 [![License](https://img.shields.io/badge/License-MIT-59d6c4)](LICENSE)
+[![GitHub](https://img.shields.io/badge/GitHub-imlinhanchao%2Fpix--smith-181717?logo=github)](https://github.com/imlinhanchao/pix-smith)
 
 `pix`（像素）+ `smith`（工匠）：一个把 [《图像与视觉》](https://developers.openai.com/zh-Hans/api/docs/guides/images-vision?api-mode=responses) 文档真正跑起来的工坊。
+
+仓库：<https://github.com/imlinhanchao/pix-smith>
 
 </div>
 
@@ -57,7 +60,7 @@
 **要求**：Node.js ≥ 22（使用内置 `node:sqlite`），一个可用的 OpenAI API key。
 
 ```bash
-git clone <your-repo-url> pixsmith && cd pixsmith
+git clone https://github.com/imlinhanchao/pix-smith.git && cd pix-smith
 npm install
 cp .env.example .env      # 按注释填好内部变量
 npm run dev               # http://localhost:3100
@@ -180,6 +183,12 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | [docs/api-notes.md](docs/api-notes.md) | 从官方文档整理的请求/响应结构、参数、限制（实现依据） |
 | [docs/FOUNDATION.md](docs/FOUNDATION.md) | 页面开发契约（接口、CSS 类、文件归属） |
 | [docs/reference/](docs/reference/) | 抓取的官方文档 Markdown 原文 |
+
+## 参与贡献
+
+- 问题与建议：<https://github.com/imlinhanchao/pix-smith/issues>
+- Pull Request 欢迎；提交前请跑 `npm run typecheck` 与 `npm run check:tokens`
+- 涉及界面的改动建议附一张截图，涉及生成逻辑的改动请说明用到的模型与参数
 
 ## 致谢
 
