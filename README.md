@@ -12,6 +12,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-8b8cff)](docs/MCP.md)
 [![License](https://img.shields.io/badge/License-MIT-59d6c4)](LICENSE)
 [![GitHub](https://img.shields.io/badge/GitHub-imlinhanchao%2Fpix--smith-181717?logo=github)](https://github.com/imlinhanchao/pix-smith)
+[![CI](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml/badge.svg)](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml)
 
 `pix`（像素）+ `smith`（工匠）：一个把 [《图像与视觉》](https://developers.openai.com/zh-Hans/api/docs/guides/images-vision?api-mode=responses) 文档真正跑起来的工坊。
 
