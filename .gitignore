@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+build/
+.env
+.env.local
+data/
+.pnpm-store/
+*.log
+.DS_Store
+next-env.d.ts
+tsconfig.tsbuildinfo
+.tmp/
