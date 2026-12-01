@@ -115,16 +115,8 @@ a:hover {
 }
 
 .brand-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: linear-gradient(140deg, var(--accent), #4a7dff 55%, var(--accent-2));
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 8px 22px -10px rgba(139, 140, 255, 0.9);
-  display: grid;
-  place-items: center;
-  font-size: 15px;
-  font-weight: 700;
-  color: #0a0b10;
+  display: block;
+  flex: 0 0 auto;
 }
 
 .brand-name {
@@ -975,16 +967,10 @@ a:hover {
 }
 
 .login-logo {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
-  background: linear-gradient(140deg, var(--accent), #4a7dff 55%, var(--accent-2));
-  display: grid;
-  place-items: center;
-  font-weight: 800;
-  color: #0a0b10;
+  display: block;
   margin-bottom: 18px;
   font-size: 18px;
+  font-weight: 800;
 }
 
 .login-title {
