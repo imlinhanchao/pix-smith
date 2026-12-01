@@ -20,5 +20,14 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "typescript": "5.9.3"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imlinhanchao/pix-smith.git"
+  },
+  "homepage": "https://github.com/imlinhanchao/pix-smith#readme",
+  "bugs": {
+    "url": "https://github.com/imlinhanchao/pix-smith/issues"
+  },
+  "author": "imlinhanchao"
 }
