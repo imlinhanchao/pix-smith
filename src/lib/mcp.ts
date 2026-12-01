@@ -20,8 +20,8 @@ import type { UsageLike } from "./pricing";
 export const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 export const MCP_SERVER_INFO = {
-  name: "image-studio",
-  title: "OpenAI Image Studio",
+  name: "pixsmith",
+  title: "PixSmith（像素匠）",
   version: "0.1.0",
 };
 

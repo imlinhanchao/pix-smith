@@ -45,7 +45,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     return jsonResponse(
       rpcError(null, -32001, message, { reason: auth.reason, server: MCP_SERVER_INFO.name }),
       401,
-      { "www-authenticate": 'Bearer realm="image-studio", error="invalid_token"' },
+      { "www-authenticate": 'Bearer realm="pixsmith", error="invalid_token"' },
     );
   }
 

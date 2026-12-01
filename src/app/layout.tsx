@@ -2,8 +2,8 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "OpenAI Image Studio",
-  description: "Responses API 图像生成与视觉分析工作台：文生图 / 改图 / 看图 / Token 与费用估算",
+  title: "PixSmith · 图像与视觉工作台",
+  description: "PixSmith（像素匠）：Responses API 图像生成、视觉分析、表情包工坊与 MCP 接入",
 };
 
 export const viewport: Viewport = {

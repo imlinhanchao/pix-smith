@@ -90,7 +90,7 @@ export default function Sidebar({ user }: { user: string }) {
       <div className="brand">
         <BrandMark />
         <div>
-          <div className="brand-name">Image Studio</div>
+          <div className="brand-name">PixSmith</div>
           <div className="brand-sub">Responses API</div>
         </div>
       </div>

@@ -41,7 +41,7 @@ export default function LoginForm() {
     <div className="login-wrap">
       <div className="login-card">
         <div style={{ marginBottom: 18 }}><BrandMark size={42} /></div>
-        <h1 className="login-title">Image Studio</h1>
+        <h1 className="login-title">PixSmith</h1>
         <p className="login-sub">Responses API 图像工作台 · 请先登录</p>
 
         {error ? <div className="login-error">{error}</div> : null}

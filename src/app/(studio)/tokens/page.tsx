@@ -119,11 +119,11 @@ export default function TokensPage() {
   const snippets = useMemo(() => {
     const token = fresh?.token ?? "mcp_你的令牌";
     return {
-      claude: `claude mcp add --transport http image-studio ${endpoint} \\\n  --header "Authorization: Bearer ${token}"`,
+      claude: `claude mcp add --transport http pixsmith ${endpoint} \\\n  --header "Authorization: Bearer ${token}"`,
       cursor: JSON.stringify(
         {
           mcpServers: {
-            "image-studio": {
+            "pixsmith": {
               url: endpoint,
               headers: { Authorization: `Bearer ${token}` },
             },
@@ -132,7 +132,7 @@ export default function TokensPage() {
         null,
         2,
       ),
-      codex: `# ~/.codex/config.toml\n[mcp_servers.image-studio]\nurl = "${endpoint}"\nbearer_token_env_var = "IMAGE_STUDIO_TOKEN"\n\n# 然后在 shell 里：\nexport IMAGE_STUDIO_TOKEN="${token}"`,
+      codex: `# ~/.codex/config.toml\n[mcp_servers.pixsmith]\nurl = "${endpoint}"\nbearer_token_env_var = "PIXSMITH_TOKEN"\n\n# 然后在 shell 里：\nexport PIXSMITH_TOKEN="${token}"`,
       curl: `curl -s ${endpoint} \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`,
     };
   }, [endpoint, fresh]);

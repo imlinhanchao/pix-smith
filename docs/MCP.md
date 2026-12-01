@@ -28,7 +28,7 @@
              "data": { "reason": "missing_token" } } }
 ```
 
-HTTP 401，并带 `WWW-Authenticate: Bearer realm="image-studio"`。`reason` 取值：`missing_token` / `invalid_token` / `revoked_token`。
+HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值：`missing_token` / `invalid_token` / `revoked_token`。
 
 ## 2. 工具一览
 
@@ -99,7 +99,7 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="image-studio"`。`reason` 取
 ### Claude Code
 
 ```bash
-claude mcp add --transport http image-studio http://127.0.0.1:3100/api/mcp \
+claude mcp add --transport http pixsmith http://127.0.0.1:3100/api/mcp \
   --header "Authorization: Bearer mcp_你的令牌"
 ```
 
@@ -108,7 +108,7 @@ claude mcp add --transport http image-studio http://127.0.0.1:3100/api/mcp \
 ```json
 {
   "mcpServers": {
-    "image-studio": {
+    "pixsmith": {
       "url": "http://127.0.0.1:3100/api/mcp",
       "headers": { "Authorization": "Bearer mcp_你的令牌" }
     }
@@ -120,13 +120,13 @@ claude mcp add --transport http image-studio http://127.0.0.1:3100/api/mcp \
 
 ```toml
 # ~/.codex/config.toml
-[mcp_servers.image-studio]
+[mcp_servers.pixsmith]
 url = "http://127.0.0.1:3100/api/mcp"
-bearer_token_env_var = "IMAGE_STUDIO_TOKEN"
+bearer_token_env_var = "PIXSMITH_TOKEN"
 ```
 
 ```bash
-export IMAGE_STUDIO_TOKEN="mcp_你的令牌"
+export PIXSMITH_TOKEN="mcp_你的令牌"
 ```
 
 ### 其他 agent

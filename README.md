@@ -1,4 +1,6 @@
-# Image Studio —— OpenAI Responses API 图像工作台
+# PixSmith（像素匠）—— OpenAI Responses API 图像工作台
+
+> **PixSmith** = pix（像素）+ smith（工匠）。一个把图像能力做成工具台的“像素匠人”：能生成、能看图、能算钱、能打表情包，还能通过 MCP 把同一套能力交给其他 agent 使用。
 
 把 [《图像与视觉》](https://developers.openai.com/zh-Hans/api/docs/guides/images-vision?api-mode=responses) 这份文档做成了一个能真正跑起来的 Web App：
 生成/编辑图像、分析图像、按文档公式估算 token 与费用、并把每次调用记录进本地 SQLite。

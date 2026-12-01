@@ -51,14 +51,17 @@ async function getJSON(url) {
 
 async function main() {
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  fs.mkdirSync(".tmp/chrome-profile", { recursive: true });
+  const profileDir = args.includes("--fresh")
+    ? `.tmp/chrome-profile-${Date.now()}`
+    : ".tmp/chrome-profile";
+  fs.mkdirSync(profileDir, { recursive: true });
 
   const chrome = spawn(
     "google-chrome",
     [
       "--headless=new",
       `--remote-debugging-port=${PORT}`,
-      "--user-data-dir=.tmp/chrome-profile",
+      `--user-data-dir=${profileDir}`,
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-gpu",
@@ -165,6 +168,13 @@ async function main() {
       /* ignore */
     }
     chrome.kill("SIGKILL");
+    if (args.includes("--fresh")) {
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
