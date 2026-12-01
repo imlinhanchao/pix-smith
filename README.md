@@ -59,7 +59,7 @@
 ```bash
 git clone <your-repo-url> pixsmith && cd pixsmith
 npm install
-cp .env.example .env      # 若仓库未提供该文件，按下面的表格手动创建 .env
+cp .env.example .env      # 按注释填好内部变量
 npm run dev               # http://localhost:3100
 ```
 
@@ -83,7 +83,7 @@ npm run build && npm start
 | `SESSION_DAYS` |  | 会话有效期，默认 7 天 |
 | `DB_PATH` / `IMAGE_DIR` |  | 默认 `data/app.db` / `data/images` |
 
-> `.env`、`data/`、`.next/`、`.tmp/` 均已被 `.gitignore` 排除。
+> `.env`、`data/`、`.next/`、`.tmp/` 均已被 `.gitignore` 排除；仓库里只保留不含真实密钥的 [.env.example](.env.example)。
 
 ## 页面
 
