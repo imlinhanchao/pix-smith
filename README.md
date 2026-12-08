@@ -6,12 +6,12 @@
 
 **OpenAI Responses API 图像工作台** —— 生成、看图、估费、做表情包，并通过 MCP 把同一套能力交给其他 agent。
 
-[![Next.js](https://img.shields.io/badge/Next.js-15-black?logo=nextdotjs)](https://nextjs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
-[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org)
-[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-8b8cff)](docs/MCP.md)
-[![License](https://img.shields.io/badge/License-MIT-59d6c4)](LICENSE)
-[![GitHub](https://img.shields.io/badge/GitHub-imlinhanchao%2Fpix--smith-181717?logo=github)](https://github.com/imlinhanchao/pix-smith)
+[![Next.js](docs/brand/badges/nextjs.svg)](https://nextjs.org)
+[![TypeScript](docs/brand/badges/typescript.svg)](https://www.typescriptlang.org)
+[![Node.js](docs/brand/badges/nodejs.svg)](https://nodejs.org)
+[![MCP](docs/brand/badges/mcp.svg)](docs/MCP.md)
+[![License](docs/brand/badges/license.svg)](LICENSE)
+[![GitHub](docs/brand/badges/github.svg)](https://github.com/imlinhanchao/pix-smith)
 [![CI](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml/badge.svg)](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml)
 
 `pix`（像素）+ `smith`（工匠）：一个把 [《图像与视觉》](https://developers.openai.com/zh-Hans/api/docs/guides/images-vision?api-mode=responses) 文档真正跑起来的工坊。
