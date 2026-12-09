@@ -38,6 +38,21 @@ export interface AssetRecord {
   created_at: string;
 }
 
+/** 生图供应商（API Key 存 SQLite，仅服务端读取） */
+export interface ProviderRecord {
+  id: string;
+  label: string;
+  mode: "responses" | "images" | "gemini" | "grok";
+  base: string;
+  api_key: string;
+  /** JSON 数组字符串，图像模型 id 列表（空数组表示自动探测） */
+  models: string;
+  sort_order: number;
+  enabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ApiTokenRecord {
   id: string;
   name: string;
@@ -94,6 +109,23 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   revoked_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON api_tokens(token_hash);
+CREATE TABLE IF NOT EXISTS providers (
+  id         TEXT PRIMARY KEY,
+  label      TEXT NOT NULL,
+  mode       TEXT NOT NULL DEFAULT 'responses',
+  base       TEXT NOT NULL,
+  api_key    TEXT NOT NULL DEFAULT '',
+  models     TEXT NOT NULL DEFAULT '[]',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_providers_sort ON providers(sort_order, created_at);
+CREATE TABLE IF NOT EXISTS app_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
 
 const g = globalThis as unknown as { __studioDb?: DatabaseSync };
@@ -171,6 +203,11 @@ export function completeRun(
     now(),
     id,
   );
+}
+
+/** 请求体入库：先建 run 才能保存内联图片资产（assets.run_id 外键），所以请求 JSON 在 run 建好后补写 */
+export function updateRunRequest(id: string, request: unknown): void {
+  getDb().prepare(`UPDATE runs SET request_json = ? WHERE id = ?`).run(JSON.stringify(request ?? {}), id);
 }
 
 export function getRun(id: string): RunRecord | null {
@@ -297,6 +334,125 @@ export function getApiToken(id: string): ApiTokenRecord | null {
     | ApiTokenRecord
     | undefined;
   return row ?? null;
+}
+
+// ---------------------------------------------------------------- app meta
+
+export function getMeta(key: string): string | null {
+  const row = getDb().prepare(`SELECT value FROM app_meta WHERE key = ?`).get(key) as unknown as
+    | { value: string }
+    | undefined;
+  return row?.value ?? null;
+}
+
+export function setMeta(key: string, value: string): void {
+  getDb()
+    .prepare(`INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+    .run(key, value);
+}
+
+// ---------------------------------------------------------------- providers
+
+export function listProviderRecords(): ProviderRecord[] {
+  return getDb()
+    .prepare(`SELECT * FROM providers ORDER BY sort_order ASC, created_at ASC`)
+    .all() as unknown as ProviderRecord[];
+}
+
+export function getProviderRecord(id: string): ProviderRecord | null {
+  const row = getDb().prepare(`SELECT * FROM providers WHERE id = ?`).get(id) as unknown as
+    | ProviderRecord
+    | undefined;
+  return row ?? null;
+}
+
+export function countProviderRecords(): number {
+  const row = getDb().prepare(`SELECT COUNT(*) AS n FROM providers`).get() as unknown as { n: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
+export function insertProviderRecord(rec: {
+  id: string;
+  label: string;
+  mode: "responses" | "images" | "gemini" | "grok";
+  base: string;
+  apiKey: string;
+  models: string[];
+  sortOrder: number;
+  enabled: boolean;
+}): ProviderRecord {
+  const at = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO providers (id, label, mode, base, api_key, models, sort_order, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      rec.id,
+      rec.label,
+      rec.mode,
+      rec.base,
+      rec.apiKey,
+      JSON.stringify(rec.models),
+      rec.sortOrder,
+      rec.enabled ? 1 : 0,
+      at,
+      at,
+    );
+  return getProviderRecord(rec.id)!;
+}
+
+export function updateProviderRecord(
+  id: string,
+  patch: {
+    label?: string;
+    mode?: "responses" | "images" | "gemini" | "grok";
+    base?: string;
+    apiKey?: string;
+    models?: string[];
+    sortOrder?: number;
+    enabled?: boolean;
+  },
+): ProviderRecord | null {
+  const current = getProviderRecord(id);
+  if (!current) return null;
+  getDb()
+    .prepare(
+      `UPDATE providers SET label = ?, mode = ?, base = ?, api_key = ?, models = ?, sort_order = ?, enabled = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(
+      patch.label ?? current.label,
+      patch.mode ?? current.mode,
+      patch.base ?? current.base,
+      patch.apiKey !== undefined ? patch.apiKey : current.api_key,
+      patch.models !== undefined ? JSON.stringify(patch.models) : current.models,
+      patch.sortOrder ?? current.sort_order,
+      patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : current.enabled,
+      new Date().toISOString(),
+      id,
+    );
+  return getProviderRecord(id);
+}
+
+export function deleteProviderRecord(id: string): boolean {
+  const res = getDb().prepare(`DELETE FROM providers WHERE id = ?`).run(id);
+  return Number(res.changes ?? 0) > 0;
+}
+
+/** 按给定 id 顺序重写 sort_order（未列出的保持原值） */
+export function reorderProviderRecords(order: string[]): void {
+  const db = getDb();
+  const stmt = db.prepare(`UPDATE providers SET sort_order = ?, updated_at = ? WHERE id = ?`);
+  const at = new Date().toISOString();
+  order.forEach((id, index) => stmt.run(index, at, id));
+}
+
+export function nextProviderSortOrder(): number {
+  const row = getDb().prepare(`SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM providers`).get() as unknown as
+    | { n: number }
+    | undefined;
+  return Number(row?.n ?? 0);
 }
 
 /** 按 request_json 里的 packId 找同一包的所有记录（表情包按 pack 分组） */

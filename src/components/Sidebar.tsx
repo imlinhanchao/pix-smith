@@ -4,11 +4,14 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 import BrandMark from "./BrandMark";
+import { useStudioProvider } from "./provider-context";
+import { providerCapabilities, unavailableReason, type ProviderCapabilities } from "@/lib/capabilities";
 
 const NAV = [
   {
     href: "/generate",
     label: "生成 / 编辑",
+    capability: "generate" as keyof ProviderCapabilities,
     icon: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
         <rect x="3" y="3" width="18" height="18" rx="3" />
@@ -18,8 +21,20 @@ const NAV = [
     ),
   },
   {
+    href: "/providers",
+    label: "供应商",
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+        <rect x="3" y="4" width="18" height="6.5" rx="2" />
+        <rect x="3" y="13.5" width="18" height="6.5" rx="2" />
+        <path d="M7 7.2h.01M7 16.8h.01M11 7.2h4M11 16.8h4" />
+      </svg>
+    ),
+  },
+  {
     href: "/stickers",
     label: "表情包",
+    capability: "transparent" as keyof ProviderCapabilities,
     icon: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
         <rect x="3" y="3" width="18" height="18" rx="5" />
@@ -30,6 +45,7 @@ const NAV = [
   {
     href: "/analyze",
     label: "视觉分析",
+    capability: "analyze" as keyof ProviderCapabilities,
     icon: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
         <circle cx="12" cy="12" r="3.2" />
@@ -73,6 +89,8 @@ export default function Sidebar({ user }: { user: string }) {
   const pathname = usePathname();
   const router = useRouter();
   const [busy, setBusy] = useState(false);
+  const { selected, loading } = useStudioProvider();
+  const caps = providerCapabilities(selected);
 
   async function logout() {
     setBusy(true);
@@ -91,7 +109,7 @@ export default function Sidebar({ user }: { user: string }) {
         <BrandMark />
         <div>
           <div className="brand-name">PixSmith</div>
-          <div className="brand-sub">Responses API</div>
+          <div className="brand-sub">AI 图像工作台</div>
         </div>
       </div>
 
@@ -99,6 +117,28 @@ export default function Sidebar({ user }: { user: string }) {
         <div className="nav-label">工作台</div>
         {NAV.map((item) => {
           const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+          const capability = (item as { capability?: keyof ProviderCapabilities }).capability;
+          const noProviderReady = !loading && !selected;
+          const blocked = capability ? noProviderReady || (selected ? !caps[capability] : false) : false;
+          const reason = blocked
+            ? capability && selected
+              ? unavailableReason(capability, selected)
+              : "没有可用的生图供应商，请先到「供应商」页面添加"
+            : undefined;
+          if (blocked) {
+            return (
+              <span
+                key={item.href}
+                className="nav-item"
+                aria-disabled="true"
+                title={reason}
+                style={{ opacity: 0.38, cursor: "not-allowed", filter: "grayscale(1)" }}
+              >
+                <span className="nav-icon">{item.icon}</span>
+                <span>{item.label}</span>
+              </span>
+            );
+          }
           return (
             <Link key={item.href} href={item.href} className={`nav-item${active ? " active" : ""}`}>
               <span className="nav-icon">{item.icon}</span>

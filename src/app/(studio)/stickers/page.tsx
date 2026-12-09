@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { providerCapabilities, unavailableReason } from "@/lib/capabilities";
+import { useStudioProvider } from "@/components/provider-context";
 import {
   DEFAULT_EXPRESSIONS,
   MEME_KEY_COLORS,
@@ -33,6 +35,11 @@ interface PackState {
   usageTokens: number;
   sheets: { a?: string; b?: string };
 }
+
+/** 供应商模型为空时的兜底列表 */
+const FALLBACK_MAINLINE_MODELS = ["gpt-6.2-astra"];
+const FALLBACK_IMAGE_MODELS = ["gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2"];
+const FALLBACK_GEMINI_MODELS = ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "nano-banana-pro-preview"];
 
 const CHARACTER_EXAMPLES = [
   "一只橘色的小猫，圆脸、短腿、尾巴蓬松",
@@ -75,6 +82,31 @@ export default function StickersPage() {
   const [pack, setPack] = useState<PackState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  // 供应商来自全局 header；透明背景 / GIF / 技能能力按供应商能力判定
+  const {
+    selected: provider,
+    loading: providerLoading,
+    error: providerError,
+  } = useStudioProvider();
+  const caps = providerCapabilities(provider);
+  const blocked = !providerLoading && (!provider || !caps.transparent);
+  const modeBlocked =
+    !providerLoading && Boolean(provider) && (skillMode || mode === "animated") && !caps.animatedStickers;
+
+  // 模型下拉选项：优先供应商自己的列表，空则按供应商模式兜底
+  const mainlineModels = provider?.mainlineModels?.length ? provider.mainlineModels : FALLBACK_MAINLINE_MODELS;
+  const imageModels = provider?.models?.length
+    ? provider.models
+    : provider?.mode === "gemini"
+      ? FALLBACK_GEMINI_MODELS
+      : FALLBACK_IMAGE_MODELS;
+
+  useEffect(() => {
+    if (!provider) return;
+    setModel((current) => (mainlineModels.includes(current) ? current : mainlineModels[0]));
+    setImageModel((current) => (imageModels.includes(current) ? current : imageModels[0]));
+  }, [provider, mainlineModels, imageModels]);
 
   useEffect(() => {
     try {
@@ -177,7 +209,7 @@ export default function StickersPage() {
   }
 
   async function start() {
-    if (running) return;
+    if (running || blocked || modeBlocked) return;
     setError(null);
     if (!character.trim()) {
       setError("先描述一下角色：它是什么、长什么样");
@@ -220,6 +252,7 @@ export default function StickersPage() {
                 size: "1536x1024",
                 model,
                 imageModel,
+                provider: provider?.id,
                 referenceDataUrl: refImage?.dataUrl ?? null,
               }
             : {
@@ -233,6 +266,7 @@ export default function StickersPage() {
                 size,
                 model,
                 imageModel,
+                provider: provider?.id,
                 referenceDataUrl: refImage?.dataUrl ?? null,
               },
         ),
@@ -405,12 +439,69 @@ export default function StickersPage() {
         <div className="row wrap">
           <span className="badge badge-info">透明背景</span>
           {mode === "animated" ? <span className="badge">GIF · {frameCount} 帧</span> : <span className="badge">PNG</span>}
+          {providerLoading ? (
+            <span className="badge">
+              <span className="spinner" />
+              正在检测供应商…
+            </span>
+          ) : providerError ? (
+            <span className="badge badge-danger">{providerError}</span>
+          ) : null}
           <Link className="badge" href="/tokens">
             也能被 agent 调用
           </Link>
         </div>
       </header>
 
+      {blocked ? (
+        <section className="panel" style={{ marginBottom: 18, borderColor: "rgba(245, 181, 103, 0.4)" }}>
+          <div className="panel-head">
+            <h2 className="panel-title">当前供应商不支持透明背景</h2>
+            <span className="badge badge-warn">表情包工坊不可用</span>
+          </div>
+          <div className="panel-body">
+            <div className="hint" style={{ lineHeight: 1.9 }}>
+              {unavailableReason("transparent", provider)}
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <Link className="btn btn-sm" href="/providers">
+                管理供应商
+              </Link>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {!blocked && modeBlocked ? (
+        <section className="panel" style={{ marginBottom: 18, borderColor: "rgba(245, 181, 103, 0.4)" }}>
+          <div className="panel-head">
+            <h2 className="panel-title">当前供应商不支持 GIF / 技能</h2>
+            <span className="badge badge-warn">当前模式不可用</span>
+          </div>
+          <div className="panel-body">
+            <div className="hint" style={{ lineHeight: 1.9 }}>
+              {unavailableReason("animatedStickers", provider)}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {!blocked && !modeBlocked && provider ? (
+        <div className="hint" style={{ marginBottom: 18 }}>
+          当前供应商：
+          <span className="mono">
+            {provider.label} · {provider.mode}
+          </span>
+        </div>
+      ) : null}
+
+      <div
+        style={
+          blocked
+            ? { opacity: 0.45, pointerEvents: "none", filter: "grayscale(0.7)" }
+            : undefined
+        }
+      >
       <div className="split">
         {/* --------------------------------- 左：配置 --------------------------------- */}
         <div className="stack">
@@ -806,13 +897,46 @@ export default function StickersPage() {
                 <summary className="label" style={{ cursor: "pointer" }}>
                   高级：模型
                 </summary>
+                {provider?.mode === "responses" ? (
+                  <div className="field" style={{ marginTop: 10 }}>
+                    <label className="label" htmlFor="sticker-mainline">
+                      主模型 <span className="opt">Responses 专用</span>
+                    </label>
+                    <select
+                      id="sticker-mainline"
+                      className="select mono"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                    >
+                      {mainlineModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                      {mainlineModels.includes(model) ? null : <option value={model}>{model}</option>}
+                    </select>
+                  </div>
+                ) : null}
                 <div className="field" style={{ marginTop: 10 }}>
-                  <label className="label">主模型</label>
-                  <input className="input mono" value={model} onChange={(e) => setModel(e.target.value)} />
-                </div>
-                <div className="field" style={{ marginTop: 10 }}>
-                  <label className="label">图像模型</label>
-                  <input className="input mono" value={imageModel} onChange={(e) => setImageModel(e.target.value)} />
+                  <label className="label" htmlFor="sticker-image-model">
+                    图像模型
+                  </label>
+                  <select
+                    id="sticker-image-model"
+                    className="select mono"
+                    value={imageModel}
+                    onChange={(e) => setImageModel(e.target.value)}
+                  >
+                    {imageModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                    {imageModels.includes(imageModel) ? null : <option value={imageModel}>{imageModel}</option>}
+                  </select>
+                  {provider?.mode === "gemini" ? (
+                    <div className="hint">Gemini 图像模型（如 gemini-nano-banana-3）</div>
+                  ) : null}
                 </div>
               </details>
             </div>
@@ -825,11 +949,35 @@ export default function StickersPage() {
             </div>
           ) : null}
 
-          <button type="button" className="btn btn-primary btn-block" onClick={() => void start()} disabled={running}>
+          {blocked || modeBlocked ? (
+            <div className="hint">
+              {blocked
+                ? unavailableReason("transparent", provider)
+                : unavailableReason("animatedStickers", provider)}
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            className="btn btn-primary btn-block"
+            onClick={() => void start()}
+            disabled={running || blocked || modeBlocked}
+            title={
+              blocked
+                ? unavailableReason("transparent", provider)
+                : modeBlocked
+                  ? unavailableReason("animatedStickers", provider)
+                  : undefined
+            }
+          >
             {running ? (
               <>
                 <span className="spinner" /> {statusText || "生成中…"}
               </>
+            ) : blocked ? (
+              <>没有可用的透明背景供应商</>
+            ) : modeBlocked ? (
+              <>当前模式需要 Responses 供应商</>
             ) : (
               <>{skillMode ? `用技能制作 ${total} 张贴纸` : `制作表情包（${total} 张）`}</>
             )}
@@ -1015,6 +1163,7 @@ export default function StickersPage() {
             </div>
           </details>
         </div>
+      </div>
       </div>
     </div>
   );

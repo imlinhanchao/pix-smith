@@ -7,10 +7,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { absPath } from "../env";
 import { completeRun, createRun, getAsset } from "../db";
-import { errorPayload, openaiJson } from "../openai";
+import { errorPayload, providerJson } from "../openai";
 import { buildGenerateRequest, type GeneratePayload } from "../requests";
 import { findImageCall } from "../response";
 import { saveBase64Image, saveImageBuffer } from "../storage";
+import { selectProvider, type ImageProvider } from "../providers";
 import type { UsageLike } from "../pricing";
 import { decodePng } from "../png";
 import { encodePng, type RgbaImage } from "../png";
@@ -59,6 +60,8 @@ export interface MemeStickerOptions {
   size: string;
   referenceDataUrl?: string | null;
   language: string;
+  /** 指定使用的 Responses 供应商（右上角全局选择的那个）；不传则自动选在线供应商 */
+  providerId?: string | null;
 }
 
 export interface MemeStickerItem {
@@ -129,6 +132,7 @@ export function buildSheetPrompt(opts: MemeStickerOptions, sheet: "a" | "b"): st
 async function generateSheet(
   payload: GeneratePayload,
   meta: { packId: string; sheet: "a" | "b" },
+  provider: ImageProvider,
 ): Promise<{
   ok: boolean;
   runId: string;
@@ -153,7 +157,9 @@ async function generateSheet(
   });
 
   try {
-    const { data, requestId } = await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 300_000 });
+    const { data, requestId } = await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, {
+      timeoutMs: 300_000,
+    });
     const call = findImageCall(data);
     const toolUsage = (data.tool_usage ?? null) as { image_gen?: UsageLike } | null;
     const mainUsage = (data.usage ?? null) as UsageLike | null;
@@ -200,6 +206,8 @@ export async function generateMemeStickerPack(
   items: MemeStickerItem[];
   failedSheets: string[];
 }> {
+  // 贴纸表需要透明背景，只有 Responses 供应商支持；自动选一个在线的
+  const provider = await selectProvider({ id: opts.providerId ?? null, requireMode: "responses" });
   const packId = `ms_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   onEvent({ type: "start", packId, total: 12, skill: "meme-sticker", source: MEME_STICKER_SOURCE });
 
@@ -228,7 +236,7 @@ export async function generateMemeStickerPack(
       images: reference ? [{ kind: "data", dataUrl: reference }] : [],
       params: { ...baseParams, action: reference ? "edit" : "generate" },
     };
-    const r = await generateSheet(payload, { packId, sheet });
+    const r = await generateSheet(payload, { packId, sheet }, provider);
     if (!r.ok || !r.asset) {
       failedSheets.push(sheet);
       onEvent({ type: "error", phase: `sheet_${sheet}`, message: r.error?.message ?? "贴纸表生成失败" });

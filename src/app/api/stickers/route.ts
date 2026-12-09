@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 import { fail, unauthorized } from "@/lib/api";
+import { errorPayload } from "@/lib/openai";
+import { selectTransparentProvider } from "@/lib/providers";
 import { currentUser } from "@/lib/auth";
 import { authenticateRequest } from "@/lib/tokens";
 import {
@@ -46,6 +48,16 @@ export async function POST(req: NextRequest) {
   if (!customStyle && !STICKER_STYLES.some((s) => s.id === styleId)) return fail(400, `未知风格：${styleId}`);
 
   const mode = body.mode === "animated" ? "animated" : "static";
+  const providerId = asString(body.provider);
+
+  // 表情包需要透明背景（responses / Gemini）；指定了供应商就用它，否则自动选在线透明供应商
+  let stickerProvider;
+  try {
+    stickerProvider = await selectTransparentProvider({ id: providerId ?? null, noGemini: mode === "animated" });
+  } catch (err) {
+    const p = errorPayload(err);
+    return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
+  }
   const presetExpressions = Array.isArray(body.expressions) ? body.expressions.filter((e): e is string => typeof e === "string" && e.trim().length > 0) : [];
   const unknown = presetExpressions.filter((e) => !STICKER_EXPRESSIONS.some((p) => p.id === e || p.label === e));
   if (unknown.length > 0) return fail(400, `未知表情：${unknown.join("、")}`);
@@ -100,9 +112,12 @@ export async function POST(req: NextRequest) {
     frameDurationMs,
     quality,
     model: asString(body.model) ?? "gpt-6.2-astra",
-    imageModel: asString(body.imageModel) ?? "gpt-image-2.6-sunburst",
+    imageModel:
+      asString(body.imageModel) ??
+      (stickerProvider.mode === "gemini" ? "gemini-nano-banana-3" : "gpt-image-2.6-sunburst"),
     size: requestedSize,
     referenceDataUrl: referenceRaw ?? null,
+    providerId: providerId ?? null,
   };
 
   const stream = new ReadableStream<Uint8Array>({

@@ -8,7 +8,12 @@
     "start": "next start -H 0.0.0.0 -p 3100",
     "typecheck": "tsc --noEmit",
     "check:tokens": "node --experimental-strip-types scripts/token-check.ts",
-    "shot": "node scripts/shot.mjs"
+    "shot": "node scripts/shot.mjs",
+    "test:images": "node scripts/test-images-mode.mjs",
+    "test:providers": "node scripts/test-providers.mjs",
+    "test:providers-crud": "node scripts/test-providers-crud.mjs",
+    "test:gemini": "node scripts/test-gemini.mjs",
+    "test:grok": "node scripts/test-grok.mjs"
   },
   "dependencies": {
     "next": "15.5.29",

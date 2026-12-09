@@ -1,8 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import type { AnalyzePayload, ImageRef } from "@/lib/requests";
 import { DETAIL_OPTIONS } from "@/lib/requests";
+import { providerCapabilities, unavailableReason } from "@/lib/capabilities";
+import { useStudioProvider } from "@/components/provider-context";
 import type { Detail } from "@/lib/vision-tokens";
 import { estimateVision, findRule } from "@/lib/vision-tokens";
 import AnalyzeForm from "./AnalyzeForm";
@@ -52,6 +55,24 @@ export default function AnalyzePage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const imagesRef = useRef<ImageItem[]>([]);
+
+  // 当前供应商来自全局 header 的上下文；视觉分析只支持 Responses 供应商
+  const {
+    selected: provider,
+    selectedId,
+    loading: providerLoading,
+    error: providerError,
+  } = useStudioProvider();
+  const caps = providerCapabilities(provider);
+  const blocked = !providerLoading && (!provider || !caps.analyze);
+  // 主模型优先用当前供应商的 mainlineModels，空则回退到 /api/models 目录
+  const providerMainline = provider?.mainlineModels?.length ? provider.mainlineModels : null;
+  const modelOptions = providerMainline ?? models;
+
+  useEffect(() => {
+    if (!provider) return;
+    setModel((current) => (modelOptions.length && !modelOptions.includes(current) ? modelOptions[0] : current));
+  }, [provider, modelOptions]);
 
   useEffect(() => {
     imagesRef.current = images;
@@ -308,7 +329,7 @@ export default function AnalyzePage() {
       const data = await requestJson<AnalyzeResponse>("/api/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, provider: selectedId }),
       });
       setResult({ ...data, submitted: { model, prompt: question, detail, images: payloadImages } });
     } catch (err) {
@@ -358,64 +379,97 @@ export default function AnalyzePage() {
           </p>
         </div>
         <div className="row wrap" style={{ gap: 8 }}>
-          {catalogBadge}
+          {providerLoading ? (
+            <span className="badge">
+              <span className="spinner" />
+              正在检测供应商…
+            </span>
+          ) : (
+            catalogBadge
+          )}
+          {providerError ? <span className="badge badge-danger">{providerError}</span> : null}
           <span className="badge badge-info">{MAX_IMAGES} 张以内</span>
         </div>
       </div>
 
-      <div className="split">
-        <div className="stack">
-          <ImageInputs
-            images={images}
-            mode={mode}
-            onModeChange={setMode}
-            onAddUrl={addUrl}
-            onAddFiles={addFiles}
-            onRemove={removeImage}
-            onClear={clearImages}
-          />
-          <AnalyzeForm
-            models={models}
-            modelsSource={modelsSource}
-            model={model}
-            onModelChange={changeModel}
-            prompt={prompt}
-            onPromptChange={changePrompt}
-            detail={detail}
-            onDetailChange={setDetail}
-            supportedDetails={supportedDetails}
-            ruleLabel={rule?.label ?? null}
-            estimate={estimate}
-            busy={busy}
-            canSubmit={canSubmit}
-            formError={formError}
-            onSubmit={() => {
-              void submit();
-            }}
-          />
+      {blocked ? (
+        <section className="panel" style={{ marginBottom: 18, borderColor: "rgba(245, 181, 103, 0.4)" }}>
+          <div className="panel-head">
+            <h2 className="panel-title">当前供应商不支持视觉分析</h2>
+            <span className="badge badge-warn">视觉分析不可用</span>
+          </div>
+          <div className="panel-body">
+            <div className="hint" style={{ lineHeight: 1.9 }}>
+              {unavailableReason("analyze", provider)}
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <Link className="btn btn-sm" href="/providers">
+                管理供应商
+              </Link>
+            </div>
+          </div>
+        </section>
+      ) : provider ? (
+        <div className="hint" style={{ marginBottom: 14 }}>
+          当前供应商：<span className="mono">{provider.label} · {provider.mode}</span>
         </div>
+      ) : null}
 
-        <div className="stack">
-          {error ? <ErrorCard error={error} onDismiss={() => setError(null)} /> : null}
+      <div style={blocked ? { opacity: 0.45, pointerEvents: "none", filter: "grayscale(0.7)" } : undefined}>
+        <div className="split">
+          <div className="stack">
+            <ImageInputs
+              images={images}
+              mode={mode}
+              onModeChange={setMode}
+              onAddUrl={addUrl}
+              onAddFiles={addFiles}
+              onRemove={removeImage}
+              onClear={clearImages}
+            />
+            <AnalyzeForm
+              models={modelOptions}
+              modelsSource={modelsSource}
+              model={model}
+              onModelChange={changeModel}
+              prompt={prompt}
+              onPromptChange={changePrompt}
+              detail={detail}
+              onDetailChange={setDetail}
+              supportedDetails={supportedDetails}
+              ruleLabel={rule?.label ?? null}
+              estimate={estimate}
+              busy={busy}
+              canSubmit={canSubmit}
+              formError={formError}
+              onSubmit={() => {
+                void submit();
+              }}
+            />
+          </div>
 
-          {result ? (
-            <>
-              <ResultPanel result={result} />
-              <RequestPreview submitted={result.submitted} />
-            </>
-          ) : (
-            <section className="panel" style={{ minHeight: 360, display: "grid", placeItems: "center" }}>
-              <div className="empty">
-                <div className="empty-icon">{busy ? <span className="spinner" /> : <EyeIcon size={26} />}</div>
-                {busy ? "正在分析图片…" : "还没有分析结果"}
-                {!busy ? (
-                  <p className="hint" style={{ marginTop: 8 }}>
-                    在左侧添加 1–{MAX_IMAGES} 张图片并输入问题，按 Enter 或点「开始分析」。
-                  </p>
-                ) : null}
-              </div>
-            </section>
-          )}
+          <div className="stack">
+            {error ? <ErrorCard error={error} onDismiss={() => setError(null)} /> : null}
+
+            {result ? (
+              <>
+                <ResultPanel result={result} />
+                <RequestPreview submitted={result.submitted} />
+              </>
+            ) : (
+              <section className="panel" style={{ minHeight: 360, display: "grid", placeItems: "center" }}>
+                <div className="empty">
+                  <div className="empty-icon">{busy ? <span className="spinner" /> : <EyeIcon size={26} />}</div>
+                  {busy ? "正在分析图片…" : "还没有分析结果"}
+                  {!busy ? (
+                    <p className="hint" style={{ marginTop: 8 }}>
+                      在左侧添加 1–{MAX_IMAGES} 张图片并输入问题，按 Enter 或点「开始分析」。
+                    </p>
+                  ) : null}
+                </div>
+              </section>
+            )}
+          </div>
         </div>
       </div>
 

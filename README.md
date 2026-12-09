@@ -4,7 +4,7 @@
 
 # PixSmith · 像素匠
 
-**OpenAI Responses API 图像工作台** —— 生成、看图、估费、做表情包，并通过 MCP 把同一套能力交给其他 agent。
+**OpenAI Responses API 图像工作台** —— 生成、看图、估费、做表情包，并通过 MCP 把同一套能力交给其他 agent。另可选 **OpenAI Images 协议兼容模式**，直接接 RightAPI / RC 这类中转。
 
 [![Next.js](docs/brand/badges/nextjs.svg)](https://nextjs.org)
 [![TypeScript](docs/brand/badges/typescript.svg)](https://www.typescriptlang.org)
@@ -49,6 +49,9 @@
 | 能力 | 说明 |
 | --- | --- |
 | 生成 / 编辑图像 | `tools:[{type:"image_generation"}]`；参考图、`size`/`quality`/`background`/`output_format`、GIF 帧参数、`partial_images` 流式过程图；结果带 `revised_prompt`、usage、费用估算与等价代码 |
+| Images 协议兼容 | 可选 `IMAGE_API_MODE=images`：走 `/images/generations`、`/images/edits` 的异步任务（提交 → 轮询 `/tasks/{task_id}` → 下载 URL），适配 [RightAPI/RC](https://docs.rightapi.io/docs/rc_draw/openai.html) 一类中转，支持 `xhigh`/`max` 质量与 GIF |
+| 多供应商 | 供应商与 API Key 存 SQLite，`/providers` 页面增删改查（Responses / Images 兼容 / Gemini 混用），自动探测在线；Web 下拉切换，MCP `generate_image` 用 `provider` 参数指定，不传自动选在线 |
+| Gemini（Nano Banana） | `mode=gemini` 供应商：Google 官方（同步内联 base64）与兼容中转（异步任务 + URL）都支持；宽高比、1K–8K、原生透明背景、多参考图编辑；生成页/MCP 可直接用 |
 | 视觉分析 | URL / Base64 data URL / Files API `file_id` 三种输入，1–4 张图，`detail` 按模型能力禁用，返回回答、usage、视觉 token 预估明细 |
 | Token / 费用估算 | 两套公式逐步展开（像素上限 → patch → 预算缩放 → 硬上限 → 模型系数），费用按可编辑单价折算 |
 | 表情包工坊 | 逐张生成（透明 PNG / GIF 动图）或 MemeSticker 技能（12 张 512 透明 PNG），支持批量自定义风格与表情标签、整包 ZIP |
@@ -81,6 +84,16 @@ npm run build && npm start
 | --- | --- | --- |
 | `OPENAI_API_KEY` | ✅ | 服务端专用，绝不下发浏览器；兼容旧的 `KEY` 变量名 |
 | `OPENAI_API_BASE` |  | 默认 `https://api.openai.com/v1`；使用代理时改这里（**不会**读取 shell 里的 `OPENAI_BASE_URL`） |
+| `IMAGE_API_MODE` |  | `responses`（默认）或 `images`；后者启用 OpenAI Images 协议兼容中转（RightAPI 等），见下节 |
+| `IMAGE_API_BASE` |  | images 模式端点，默认复用 `OPENAI_API_BASE`，例如 `https://www.rightapi.ai/v1` |
+| `IMAGE_API_KEY` |  | images 模式 key，默认复用 `OPENAI_API_KEY` |
+| `IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` |  | 异步任务轮询间隔（默认 4000ms）与整体等待上限（默认 600000ms） |
+| `IMAGE_PROVIDERS` |  | **仅首次导入用**：追加的生图供应商 id 列表（逗号分隔），顺序即初始排序；导入后请在 `/providers` 页面维护 |
+| `IMAGE_PROVIDER_<ID>_MODE` |  | 该供应商协议：`responses`（默认）或 `images` |
+| `IMAGE_PROVIDER_<ID>_LABEL` / `_BASE` / `_KEY` / `_MODELS` |  | 显示名 / 端点 / key / 显式图像模型列表；BASE、KEY 不填时跟随对应模式的全局配置 |
+| `GEMINI_API_KEY` |  | 可选。Gemini（Nano Banana）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
+| `XAI_API_KEY` |  | 可选。Grok（xAI）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
+| `PIXSMITH_ENV_OVERRIDE` |  | `1` 时进程环境变量优先（容器/CI 只用 env 时用）；默认以 `.env` 为主 |
 | `AUTH_USERNAME` | ✅ | 登录用户名 |
 | `AUTH_PASSWORD` | ✅ | 登录密码（**部署前务必修改**） |
 | `AUTH_SECRET` | ✅ | 会话 cookie 的 HMAC 签名密钥，泄露等于泄露登录态 |
@@ -89,11 +102,85 @@ npm run build && npm start
 
 > `.env`、`data/`、`.next/`、`.tmp/` 均已被 `.gitignore` 排除；仓库里只保留不含真实密钥的 [.env.example](.env.example)。
 
+**配置优先级**：`.env.local` > `.env` > 进程环境变量 —— 以 `.env` 为主。这样即使 shell / PM2 / 容器里残留了 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`IMAGE_API_*` 等变量，也不会覆盖项目配置（本项目历史上被 PM2 继承的旧 key 坑过）。如果部署环境只用环境变量（比如容器只注入 env），设置 `PIXSMITH_ENV_OVERRIDE=1` 即可让进程环境变量优先。改 `.env` 后重启服务生效。
+
+## Images 协议兼容（RightAPI / Right Code）
+
+默认走官方 Responses API。要用 [RightAPI 的 OpenAI 生成接口](https://docs.rightapi.io/docs/rc_draw/openai.html)（或任何 OpenAI Images 协议兼容中转）时，在 `.env` 里切换：
+
+```bash
+IMAGE_API_MODE=images
+IMAGE_API_BASE=https://www.rightapi.ai/v1   # 以控制台复制的渠道地址为准
+IMAGE_API_KEY=sk-你的key
+```
+
+重启后 `/generate` 改为异步任务流程：提交 `POST /images/generations`（带参考图时 `POST /images/edits`）→ 拿 `task_id` → 轮询 `GET /tasks/{task_id}` → 服务端下载结果 URL 并落盘。页面会实时显示任务进度，历史记录里保留请求、task 响应与本地图片；等价请求面板会生成对应的「提交 + 轮询」代码。
+
+差异与限制：
+
+- 不需要 Responses 的主模型，图像模型直接作为 `model` 发给接口（`gpt-image-2` / `-2.5-flare|sunburst` / `-2.6-flare|sunburst`）。
+- 结果只有临时图片 URL（本项目自动下载保存），没有流式过程图 `partial_images`。
+- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 images 模式下会被明确拒绝**。
+- 视觉分析、Files API、表情包仍走 `OPENAI_API_BASE` 的 Responses 端点；只想让生成/编辑走中转时，两套配置可以并存。
+- 中转的排队、限流、额度与耗时不受本项目控制；GIF 与 `xhigh`/`max` 大图建议调大 `IMAGE_API_TIMEOUT_MS`。
+
+## 多供应商管理（SQLite）
+
+供应商（名称、协议、端点、**API Key**、模型、启用状态、排序）存在 `data/app.db` 的 `providers` 表里，在 **`/providers` 页面**可视化增删改查，无需改 `.env`。API Key 只服务端读取，页面上只显示掩码（如 `sk-c…abcd`）。
+
+- **首次运行**：如果 `providers` 表为空，会把 `.env` 里的供应商作为**一次性种子**导入 SQLite（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 也一并导入）。之后只在页面/接口维护，`.env` 里的 `IMAGE_PROVIDERS` / `IMAGE_PROVIDER_*` 不再生效（保留是为了兼容旧配置和空库初始化）。
+- **在线探测**：`GET {base}/models`（3.5 秒超时，60 秒缓存；404/405 视为在线但无模型目录，用兜底列表；401/403/网络错误视为离线）。
+- **自动选择**：不指定供应商时，取排序里第一个「启用且在线」的供应商；全部离线则报错并列出每个供应商的原因。显式指定离线供应商会直接尝试，返回真实错误；指定已禁用的会提示去启用。
+- **Web**：供应商下拉在**页面右上角 header**（全站生效，显示在线状态与延迟），生成页/分析页/表情包页都使用当前选中的供应商；切换后各页模型与参数自动联动。
+- **MCP**：`generate_image` 可选参数 `provider`（id 见 `list_models` 的 `providers`）；不传自动选择；`list_models` 返回所有供应商的 `online` / `models` / `mainlineModels` 等，**不返回 API Key**。
+- 修改供应商后立即生效（探测缓存会失效），不需要重启服务。
+
+### 供应商协议
+
+| mode | 协议 | 结果 | 能力 |
+| --- | --- | --- | --- |
+| `responses` | OpenAI Responses API | base64 | 过程图、透明背景、主模型 + 图像模型 |
+| `images` | OpenAI Images 兼容（RightAPI/RC 等） | URL（逐张异步任务） | 无透明背景 / 过程图 |
+| `gemini` | Gemini generateContent（Google 官方或兼容中转，按 base host 自动识别） | Google 内联 base64；中转 URL | 原生透明背景、宽高比 / 1K–8K 档位、多参考图；无过程图 / GIF |
+| `grok` | xAI Grok Imagine（官方 Images API，同步） | `b64_json`（服务端落盘） | 宽高比 / resolution 1k–2k / 质量 auto–medium、最多 5 张参考图编辑；无透明背景 / 过程图 / GIF |
+
+Gemini 供应商在 `/providers` 里添加：mode 选 `gemini`，base 填主机（官方 `https://generativelanguage.googleapis.com`，不要加 `/v1`；中转填网关根地址），模型填 `gemini-nano-banana-3` 等（留空会自动探测）。生成页会切换成 Gemini 参数（宽高比 / 分辨率 / 透明背景），MCP 也可用 `provider` 指定，并支持 `aspect_ratio` / `image_size`。
+
+**能力 gating**：当前供应商不支持的功能，侧边栏菜单会置灰、页面整体置灰并禁用（顶部给出原因与切换提示）：
+
+| 功能 | 需要的供应商能力 |
+| --- | --- |
+| 生成 / 编辑图像 | 任意供应商 |
+| 视觉分析 | `responses`（走 OpenAI Responses 协议） |
+| 表情包 · 逐张静态 | 支持透明背景（`responses` 或 `gemini`） |
+| 表情包 · GIF / MemeSticker 技能 | `responses` |
+
+表情包页的「高级：模型」也改成了下拉：主模型取所选供应商的 `mainlineModels`（仅 responses 模式显示），图像模型取 `models`（Gemini / Grok / Images 模式下只显示图像模型）。
+
+Grok 供应商在 `/providers` 添加：mode 选 `grok`，base 填 `https://api.x.ai/v1`，key 填 xAI Console 的 `XAI_API_KEY`，模型填 `grok-imagine-image-2.0`（留空自动探测）。生成页会切换成 Grok 参数（宽高比 / resolution / 质量），参考图编辑最多 5 张（多图时提示词用 `<IMAGE_0>`、`<IMAGE_1>` 指代）；不支持透明背景，因此表情包会置灰。
+
+环境变量只用于**首次导入**（可选）：
+
+```bash
+# 空库首次启动时导入的额外供应商；顺序即默认排序
+IMAGE_PROVIDERS=rightapi,openai
+IMAGE_PROVIDER_RIGHTAPI_MODE=images
+IMAGE_PROVIDER_RIGHTAPI_LABEL=RightAPI
+IMAGE_PROVIDER_RIGHTAPI_BASE=https://api.site/v1
+IMAGE_PROVIDER_RIGHTAPI_KEY=sk-...
+IMAGE_PROVIDER_OPENAI_MODE=responses
+IMAGE_PROVIDER_OPENAI_LABEL=OpenAI 官方
+# _BASE/_KEY 不填时跟随对应模式的全局配置（responses→OPENAI_*，images→IMAGE_API_*）
+```
+
+> 已经导入后想换 key / 加供应商，直接去 `/providers` 页面操作；`.env` 改动不会影响已存在的数据库记录。需要重置时删除 `providers` 表记录（或删掉 `data/app.db` 重新初始化）。
+
 ## 页面
 
 | 路由 | 作用 |
 | --- | --- |
 | `/generate` | 生成 / 编辑图像 |
+| `/providers` | 生图供应商管理（SQLite，API Key 只显示掩码） |
 | `/stickers` | 表情包工坊（逐张 / MemeSticker 技能） |
 | `/analyze` | 视觉分析 |
 | `/calculator` | Token 与费用估算 |
@@ -130,6 +217,7 @@ src/
     auth.ts tokens.ts         会话与令牌
     db.ts                     node:sqlite schema（runs / assets / api_tokens）
     openai.ts requests.ts     调用封装与请求构造（前后端共用）
+    images-api.ts             OpenAI Images 协议兼容（异步任务 + 轮询 + URL 落盘）
     vision-tokens.ts pricing.ts   文档公式与计费
     mcp.ts                    MCP 协议与工具实现
     stickers.ts sticker-sheet.ts png.ts zip.ts   表情包生成、切图、打包
@@ -141,7 +229,7 @@ scripts/                      token 公式自检、无依赖 CDP 截图
 ```
 
 - **请求链路**：浏览器 → 同源 `/api/*` → 服务端注入 key → OpenAI；密钥不经过前端。
-- **数据**：元数据进 SQLite，图片落盘 `data/images/`；删除记录会同步删除文件。
+- **数据**：元数据与供应商 API Key 进 SQLite（`data/app.db`），图片落盘 `data/images/`；删除记录会同步删除文件。
 - **鉴权**：`(studio)` 路由组在服务端校验会话，API 未登录一律 401。
 
 ## 常用脚本
@@ -152,6 +240,11 @@ npm run build          # 生产构建
 npm start              # 生产模式，:3100
 npm run typecheck      # tsc --noEmit
 npm run check:tokens   # 用文档示例校验 token 公式（1229 / 3000 / 2458）
+npm run test:images    # Images 兼容模式端到端自测（本地 mock 中转 + 独立 dev server）
+npm run test:providers # 多供应商端到端自测（在线探测/自动选择/指定供应商/MCP/表情包）
+npm run test:providers-crud # 供应商 SQLite CRUD 端到端自测（增删改查/排序/测试/密钥落库与掩码）
+npm run test:gemini    # Gemini 供应商端到端自测（relay 异步任务 / inline_data / MCP / 供应商管理）
+npm run test:grok      # Grok（xAI）供应商端到端自测（同步 b64_json / 单图与多图编辑 / MCP / 能力置灰）
 npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 ```
 
@@ -164,6 +257,12 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | token 公式自检 | 全部通过（含文档三个工作示例） |
 | 表情包 · 逐张（透明 PNG + GIF） | 3 张 PNG 全成功；GIF896 帧/200ms 透明通道正常 |
 | 表情包 · MemeSticker 技能 | 2 张 3×2 表 → 12 张 512 透明 PNG，93s，0 失败 |
+| Images 兼容模式（RightAPI 协议） | 本地 mock 中转 E2E：文生图 / URL 与 data URL 编辑 / GIF / 提交失败 / 轮询失败 / 超时 / 历史回放 / 进度事件，全部通过 |
+| 多供应商 | 本地 mock E2E：供应商在线探测、离线跳过与自动选择、显式指定（Images / Responses 各一轮）、未知/离线供应商报错、MCP `provider` 参数、表情包自动选在线 Responses 供应商，全部通过 |
+| 供应商 SQLite CRUD | mock E2E：空库种子导入、创建/修改（key 留空不覆盖）/禁用/排序/连通性测试/删除、key 真正写入 SQLite 且接口只回掩码、CRUD 后 `/api/models` 与生成链路生效，全部通过；浏览器实测表单新增成功 |
+| Gemini（Nano Banana 3，真实 key） | Google 官方：1:1/16:9 1K 出图约 8–11s，返回内联 base64；`background: transparent` 得到 1344×756 RGBA 透明 PNG；`inline_data` 参考图编辑正常；MCP `generate_image` + `aspect_ratio/image_size` 正常；中转 flavor 的 E2E（async 任务 + URL）全绿 |
+| 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、Images 下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
+| Grok（xAI，真实 key） | 官方 `grok-imagine-image-2.0`：文生图 16:9/1k 约 10s、编辑（data URL 参考图）约 15s，均返回 b64_json 并落盘；app API 与 MCP `generate_image` 实测通过（done.grok.costUsd 0.04–0.07）；错误/能力置灰 E2E 全绿 |
 | MCP | 握手/工具列表/生成/分析/取图/整包下载全部通过，吊销后 401 |
 | 生产构建 | 通过（6 页面 + 14 个 API 路由） |
 
@@ -174,7 +273,10 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 - **表情包尺寸**：静态贴纸受最小像素预算约束（≥655,360 px）；GIF 受 3840 px 帧画布限制，固定 512 一帧。
 - **MemeSticker 切图**：依赖纯色 key 背景，若模型把 key 色画进主体或贴纸越界，需要重生成该张表。
 - **MCP 认证**：静态 Bearer 令牌，未实现 OAuth 2.1；令牌等于 OpenAI 调用权限，按 agent 分别签发。
+- **Images 兼容模式**：只覆盖生成/编辑（异步任务 + 轮询），不支持透明背景、mask、过程图与 SVG；表情包工坊不可用。中转的排队、限流与耗时不受本项目控制。
+- **Gemini 模式**：Google 官方同步返回、兼容中转走任务轮询；不支持过程图 / mask / GIF，单张按 1K–8K 档位计费。表情包逐张静态模式可用（Banana 3 原生透明）；动态 GIF 与 MemeSticker 技能仍需要 Responses 供应商。
 - **局域网访问**：默认绑 `0.0.0.0`，请改掉默认密码，不要直接暴露公网。
+- **供应商 API Key 存 SQLite（明文）**：位于 `data/app.db` 的 `providers` 表，接口只返回掩码；请保护好 `data/` 目录与数据库备份，不要提交/外发该文件。
 
 ## 文档
 

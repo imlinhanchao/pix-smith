@@ -184,3 +184,124 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 6. Whether `detail` affects `input_image` parts fed to the image_generation tool (vs edited image fidelity) is not stated.
 7. Streaming partial-image events appear only in the guide, not in the responses reference event list; exact event payload names (`partial_image_b64`, `partial_image_index`) come from sample code only.
 8. "30,000 patches" rejection vs per-model patch budgets: budgets resize silently, the 30k cap rejects — the interaction order is described but easy to implement wrongly.
+
+## 9. Images 协议兼容模式（RightAPI / Right Code）
+
+来源：<https://docs.rightapi.io/docs/rc_draw/openai.html>（OpenAI 生成）与 <https://docs.rightapi.io/docs/rc_draw/tasks.html>（任务查询），抓取于 2026-12-07。本项目通过 `IMAGE_API_MODE=images` 启用这条链路，实现见 `src/lib/images-api.ts`。
+
+### 9.1 协议流程
+
+1. `POST {base}/images/generations`（文生图）或 `POST {base}/images/edits`（图生图 / 多图融合），`Content-Type: application/json`，`Authorization: Bearer sk-xxx`。
+2. 请求体固定 `async: true`，立即返回 `{ task_id, status: "processing", progress, message }`。
+3. 轮询 `GET {base}/tasks/{task_id}`（建议 3–5 秒，整体上限 10 分钟）：处理中返回 `status: processing/queued/in_progress` 与 `progress`；失败返回 `status: failed/expired/canceled` + `error`。
+4. 完成时**不再带 `status`**，返回 OpenAI `ImagesResponse` 形状：`{ created, data: [{ url }] }`。结果固定为图片 URL，不返回 base64，`response_format` 不生效。
+5. 本项目会在服务端下载 `data[].url` 并落盘（`data/images/`），历史与页面使用本地 `/api/assets/:id`，同时把远端 URL 保留在响应 JSON 与 SSE `done.remoteUrl` 里。
+
+### 9.2 请求参数（与 Responses 的差异）
+
+| 参数 | 说明 |
+|---|---|
+| `model` | 直接写图像模型：`gpt-image-2`、`gpt-image-2.5-flare/sunburst`、`gpt-image-2.6-flare/sunburst` |
+| `prompt` / `n` / `size` / `quality` | 同 OpenAI；`quality` 对 2.5/2.6 额外支持 `xhigh`、`max` |
+| `output_format` | `png` / `jpeg` / `webp`；2.6 模型额外支持 `gif`（配 `frame_count`、`frame_duration_ms`） |
+| `output_compression` | 0–100，仅 jpeg/webp |
+| `images`（编辑） | JSON 下 `image` 与 `images` 等价：data URL 或公网 http(s) URL；**不支持** `file_id` |
+| `background` | 默认 `auto`，**不支持 `transparent`**，本项目只在用户选 `opaque` 时传 |
+| `mask` / `variations` | 当前不生效 / 不支持；`svg` 会返回 PNG |
+| `async` | 必须 `true` |
+
+### 9.3 尺寸规则
+
+像素尺寸、非 1K/2K/4K 档位：宽高都 ≤ 3840、都是 16 的倍数、长边:短边 ≤ 3:1、总像素 655,360–8,294,400；常用 1024×1024、1536×1024、1024×1536、2048×2048、2048×1152、3840×2160、2160×3840。
+
+### 9.4 本项目适配点
+
+- **配置**：`IMAGE_API_MODE=images` + `IMAGE_API_BASE`（不填复用 `OPENAI_API_BASE`）+ `IMAGE_API_KEY`（不填复用 `OPENAI_API_KEY`）；`IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` 控制轮询节奏与整体等待。
+- **只影响生成/编辑**：视觉分析（`/analyze`）与文件上传仍是 Responses/Files 协议，走 `OPENAI_API_BASE`。
+- **UI**：隐藏主模型、action、`partial_images`、`file_id`，过滤 `svg`、禁止 `transparent`，显示 task 进度；等价请求代码切到「提交 + 轮询」示例。
+- **不支持**：透明背景与 mask 导致的表情包工坊（`/stickers`、MCP `generate_sticker_pack`）在此模式下会被明确拒绝。
+
+### 9.5 多供应商（SQLite + 管理界面）
+
+实现见 `src/lib/providers.ts`、`src/lib/db.ts`（`providers` / `app_meta` 表）。供应商 = `{ id, label, mode, base, api_key, models, sort_order, enabled }`，`mode` 决定走 Responses（`/responses`，base64 结果、过程图、透明背景）还是 Images 兼容（`/images/generations|edits` + `async` 任务轮询，URL 结果）。
+
+- **存储**：供应商与 API Key 存 `data/app.db` 的 `providers` 表（明文，仅服务端读取；接口只返回 `keyMasked`，如 `sk-c…abcd`）。管理接口 `GET/POST /api/providers`、`PATCH/DELETE /api/providers/:id`、`POST /api/providers/:id/test`、`PUT /api/providers/order`；页面 `/providers`。
+- **首次导入**：`providers` 表为空时，把 `.env` 里的供应商一次性导入（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 追加），并在 `app_meta.providers_seeded` 记标记；之后不再读 `.env` 的供应商配置，改配置走页面/接口。
+- **在线探测**：`GET {base}/models`，3.5s 超时、60s 缓存；2xx 在线并缓存模型 id；400/404/405 视为在线但无模型目录（用内置兜底列表）；401/403/网络错误视为离线。供应商 key/base 变更后缓存指纹自动失效。
+- **选择规则**：显式 `provider` 只做存在性/启用/模式校验后直接使用（离线也尝试，返回真实上游错误；已禁用返回 `provider_disabled`）；未指定时按 `sort_order` 取第一个启用且在线供应商，全部离线返回 `no_online_provider` 并附每个供应商的离线原因。
+- **能力差异**：透明背景、mask、过程图、SVG 只有 `responses` 模式供应商支持；依赖透明背景的表情包工坊会先自动挑一个在线的 Responses 供应商，没有则明确报错。
+- **API**：`GET /api/models` 新增 `providers`（含 `online`、`models`、`mainlineModels`、`supports`）、`order`、`defaultProviderId`、`onlineResponsesProviderId`；`POST /api/generate` 新增可选 `provider`，SSE `done` 与历史响应带供应商信息，历史请求 JSON 里的 `_provider` 用于回放。
+- **MCP**：`generate_image` 新增 `provider` 参数；`list_models` 返回供应商列表与自动选择结果（不回传 API Key）。
+
+
+## 10. Gemini 图像供应商（Nano Banana）
+
+来源：Google AI Studio / Gemini API 文档（`generateContent`、rate limits、changelog）、RightAPI「Gemini 生成」文档（<https://docs.rightapi.io/docs/rc_draw/gemini.html>），以及 2026-12-09 用真实付费 key 的实测。
+
+### 10.1 两种形态（本项目按 base host 自动识别）
+
+| 形态 | base 示例 | 鉴权 | 流程 | 结果 |
+| --- | --- | --- | --- | --- |
+| Google 官方 | `https://generativelanguage.googleapis.com` | `x-goog-api-key` 头 | 同步 JSON | `candidates[].content.parts[].inlineData.data`（base64） |
+| 兼容中转（RightAPI 等） | `https://api.site` | `Authorization: Bearer` | 请求体 `async: true` → `task_id` → 轮询 `GET {base}/v1/tasks/{id}` | 完成后 `candidates[].content.parts[].text` 是图片 URL |
+
+识别规则：base host 含 `googleapis.com` → 官方；否则按中转处理。两者路径相同：
+`POST {base}/v1beta/models/{model}:generateContent`（base 填主机，不要带 `/v1` 或 `/v1beta`）。
+
+### 10.2 请求
+
+```json
+{
+  "contents": [
+    { "role": "user", "parts": [
+      { "text": "一只戴太空头盔的橘猫" },
+      { "inline_data": { "mime_type": "image/png", "data": "<纯 base64>" } }
+    ]}
+  ],
+  "generationConfig": {
+    "responseModalities": ["TEXT", "IMAGE"],
+    "imageConfig": { "aspectRatio": "16:9", "imageSize": "2K", "background": "transparent" }
+  }
+}
+```
+
+- 参考图：每个 `inline_data` part 一张；URL 参考图本项目会先服务端下载再转 base64；不支持 `file_id`。
+- `imageConfig.aspectRatio` 常用 1:1、3:2、2:3、3:4、4:3、4:5、5:4、9:16、16:9、21:9、1:4、4:1、1:8、8:1；`imageSize` 为 1K/2K/4K/8K（8K 仅部分新模型）。
+- `imageConfig.background: "transparent"`：Banana 3 实测返回原生透明 PNG（RGBA，alpha=0 的像素存在）；不传时可能返回 JPEG。
+- 中转形态额外带 `"async": true`。
+
+### 10.3 实测（gemini-nano-banana-3，付费层）
+
+| 场景 | 结果 |
+| --- | --- |
+| 文生图 1:1 1K | 200，约 8.4–8.8s，JPEG 1024²，usage：prompt 23 + 图像输出 1120 + 思考 453–859 |
+| `background: transparent` | 200，PNG 1024² RGBA（约 70 万像素 alpha<10，真透明） |
+| `inline_data` 参考图编辑 | 200，约 10.8s，JPEG 1024²；输入含图像 token 1120 + 文本 26 |
+| 免费层调用 | 429 `generate_content_free_tier_requests, limit: 0`（官方 rate limits：Banana 3 的 Free 档位 Not supported；需开通结算的 Paid tier） |
+
+费用按 token 计；1K 图约 1–2 美分（以 Google 账单为准）。usage 字段：`promptTokenCount`、`candidatesTokenCount`、`thoughtsTokenCount`、`promptTokensDetails[].modality`、`candidatesTokensDetails[].modality`。
+
+
+## 11. Grok（xAI）图像供应商
+
+来源：xAI Image & Video 文档与 OpenAPI（<https://docs.x.ai/developers/rest-api-reference/inference/images>、<https://docs.x.ai/openapi.json>），2026-12-09 用真实付费 key 实测。
+
+### 11.1 接口
+
+| 用途 | 请求 | 说明 |
+| --- | --- | --- |
+| 文生图 | `POST {base}/images/generations` | base 含 `/v1`，官方 `https://api.x.ai/v1`；Bearer key |
+| 编辑 | `POST {base}/images/edits` | JSON（**不支持 multipart**）；单图 `image:{url}`，多图 `images:[{url},...]`，最多 5 张；多图提示词用 `<IMAGE_0>` 等指代 |
+| 模型 | `GET {base}/models` | OpenAI 风格 `{data:[{id}]}`；图像模型 `grok-imagine-image-2.0`、`grok-imagine-image`（video 模型需排除） |
+
+请求参数：`model`、`prompt`、`n`（1–10）、`aspect_ratio`（`1:1`、`3:4`、`4:3`、`9:16`、`16:9`、`2:3`、`3:2`、`9:19.5`、`19.5:9`、`9:20`、`20:9`、`1:2`、`2:1`、`21:9`、`5:2`、`auto`）、`resolution`（`1k`/`1.5k`/`2k`）、`quality`（`auto`/`low`/`medium`，官方 REST schema 未列但实测可用）、`response_format`（`url`/`b64_json`）、`deferred`（异步 + `GET {base}/images/{request_id}` 轮询，202 pending / 200 done）。
+
+### 11.2 实测（grok-imagine-image-2.0）
+
+| 场景 | 结果 |
+| --- | --- |
+| 文生图（16:9/1k/url） | 200，约 10.5s，`data[0].url` 为 `imgen.x.ai` 临时地址；直接 urllib 下载 403，**带浏览器 UA 可下载** |
+| 文生图（b64_json） | 200，约 12s，`data[0].b64_json`（image/jpeg，约 126KB），`usage.cost_in_usd_ticks=400000000`（按 1e10 ticks/$ 即 **$0.04**） |
+| 参考图编辑（`image:{url:dataURL}`） | 200，约 15.3s，b64_json；cost ticks `700000000`（$0.07） |
+
+本项目统一用 `response_format: "b64_json"`，避免临时 URL 的防盗链；若上游只回 URL，则服务端带浏览器 UA 下载后落盘。能力：无透明背景 / 过程图 / mask / GIF；不支持 OpenAI multipart 编辑，不支持我们的 file_id 参考图。

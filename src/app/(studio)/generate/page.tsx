@@ -1,22 +1,36 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   DEFAULT_GENERATE_PARAMS,
+  DEFAULT_GROK_ASPECT,
+  DEFAULT_GROK_RESOLUTION,
+  GEMINI_ASPECT_RATIOS,
+  GEMINI_IMAGE_SIZES,
   OUTPUT_FORMATS,
   QUALITY_OPTIONS,
   SIZE_PRESETS,
+  XAI_ASPECT_RATIOS,
+  XAI_QUALITIES,
+  XAI_RESOLUTIONS,
+  buildGeminiRequest,
   buildGenerateRequest,
+  buildGrokRequest,
+  buildImagesRequest,
+  geminiModelPath,
   type GeneratePayload,
   type ImageRef,
 } from "@/lib/requests";
 import { DEFAULT_IMAGE_PRICES, imageGenCost, int, usd, type ImagePrices, type UsageLike } from "@/lib/pricing";
+import { useStudioProvider } from "@/components/provider-context";
 import CodeTabs from "./CodeTabs";
 import ErrorPanel, { CopyButton, type UiError } from "./ErrorPanel";
 
 const DEFAULT_MODEL = "gpt-6.2-astra";
 const NEXT_IMAGE_HOST = "gpt-image-2.6-sunburst";
+const GEMINI_FALLBACK_MODELS = ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "nano-banana-pro-preview"];
+const GROK_FALLBACK_MODELS = ["grok-imagine-image-2.0", "grok-imagine-image"];
 
 const EXAMPLES = [
   "Generate an image of gray tabby cat hugging an otter with an orange scarf",
@@ -29,6 +43,13 @@ interface ModelCatalog {
   image: string[];
   source: "api" | "fallback";
   fetchedAt: string;
+}
+
+/** Images 兼容模式的异步任务状态（用于进度展示） */
+interface TaskInfo {
+  taskId: string;
+  status: string;
+  progress: number | null;
 }
 
 interface RefImage {
@@ -52,6 +73,21 @@ interface GenResult {
   quality: string | null;
   usage: UsageLike | null;
   status: string;
+  /** Images 兼容模式：上游返回的图片 URL（可能同时有 asset，asset 由服务端下载落盘） */
+  remoteUrl?: string | null;
+  /** Images 兼容模式：异步任务 id，仅用于结果区展示 */
+  taskId?: string | null;
+  /** 产生这张图的供应商（SSE done 事件返回） */
+  provider?: { id?: string; label?: string; mode?: string } | null;
+  /** Gemini 模式：服务端解析/回填的宽高比与分辨率 */
+  gemini?: { aspectRatio?: string | null; imageSize?: string | null } | null;
+  /** Grok 模式：服务端回填的宽高比/分辨率/质量与费用 */
+  grok?: {
+    aspectRatio?: string | null;
+    resolution?: string | null;
+    quality?: string | null;
+    costUsd?: number | null;
+  } | null;
 }
 
 interface GenParams {
@@ -64,12 +100,23 @@ interface GenParams {
   outputCompression: number;
   moderation: "auto" | "low";
   partialImages: number;
+  /** Gemini：宽高比（GEMINI_ASPECT_RATIOS） */
+  aspectRatio?: string;
+  /** Gemini：分辨率档位（GEMINI_IMAGE_SIZES） */
+  imageSize?: string;
+  /** Grok：分辨率（XAI_RESOLUTIONS） */
+  resolution?: string;
   frameCount?: number;
   frameDurationMs?: number;
 }
 
 let seq = 0;
 const uid = () => `img_${Date.now()}_${seq++}`;
+
+/** 异步任务 id 已带 task_ 前缀，展示时缩成短 id，避免出现 "task task_xxx" */
+function shortTaskId(id: string): string {
+  return id.replace(/^task_/, "").slice(0, 8);
+}
 
 async function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -92,15 +139,23 @@ async function imageDims(src: string): Promise<{ width: number; height: number }
 function validateCustomSize(size: string): string | null {
   if (!/^\d{2,4}x\d{2,4}$/.test(size)) return "格式应为 宽x高，例如 1536x864";
   const [w, h] = size.split("x").map(Number);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return "宽高必须是正整数";
+  // 文档：宽高各自 16 的倍数、都不超过 3840、长边:短边 ≤ 3:1、总像素 655,360–8,294,400
+  if (w > 3840 || h > 3840) return "宽高都不能超过 3840px";
   if (w % 16 !== 0 || h % 16 !== 0) return "宽高都必须能被 16 整除";
-  const ratio = w / h;
-  if (ratio > 3 || ratio < 1 / 3) return "宽高比必须在 1:3 到 3:1 之间";
-  if (Math.max(w, h) > 3840 || Math.max(w, h) > 3840) return "最长边不能超过 3840px";
-  if (w > 3840 || h > 2160) return "不能超过 3840×2160";
+  const ratio = Math.max(w, h) / Math.min(w, h);
+  if (ratio > 3) return "长边:短边不能超过 3:1";
   const pixels = w * h;
   if (pixels < 655_360) return "总像素太少（至少 655,360，约 1024×640）";
   if (pixels > 8_294_400) return "总像素过多（上限 8,294,400）";
   return null;
+}
+
+/** 当前图像模型不在供应商模型列表里时，切到该供应商的第一个可用模型（Gemini 优先 nano-banana-3） */
+function pickProviderModel(current: string, models: string[], preferGeminiDefault = false): string {
+  if (!models.length || models.includes(current)) return current;
+  if (preferGeminiDefault) return models.find((m) => m.includes("nano-banana-3")) ?? models[0];
+  return models[0];
 }
 
 export default function GeneratePage() {
@@ -123,10 +178,41 @@ export default function GeneratePage() {
 
   const [prices, setPrices] = useState<ImagePrices>(DEFAULT_IMAGE_PRICES);
   const [showPrices, setShowPrices] = useState(false);
+  const [taskInfo, setTaskInfo] = useState<TaskInfo | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
   const [fileIdDraft, setFileIdDraft] = useState("");
   const fileInput = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** ?fromRun= 恢复的供应商 id，等全局上下文就绪后应用一次 */
+  const [fromRunProviderId, setFromRunProviderId] = useState<string | null>(null);
+
+  // 供应商统一由全局 header 的 StudioProvider 上下文管理
+  const {
+    providers,
+    selected: selectedProvider,
+    selectedId,
+    loading: providerLoading,
+    error: providerError,
+    setSelectedId,
+  } = useStudioProvider();
+  // 供应商 mode 目前类型里可能还没有 "grok"（Lead 正在扩 context），先按 string 比较
+  const providerMode: string | undefined = selectedProvider?.mode;
+
+  const imagesMode = providerMode === "images";
+  const geminiMode = providerMode === "gemini";
+  const grokMode = providerMode === "grok";
+  /** Grok 编辑最多 5 张参考图，其它供应商沿用 16 张上限 */
+  const maxRefImages = grokMode ? 5 : 16;
+  const base = selectedProvider?.base || (grokMode ? "https://api.x.ai/v1" : "https://api.openai.com/v1");
+  const endpointPath = geminiMode
+    ? geminiModelPath(params.imageModel)
+    : imagesMode || grokMode
+      ? images.length > 0
+        ? "/images/edits"
+        : "/images/generations"
+      : "/responses";
+  const endpoint = `${base}${endpointPath}`;
+  const noOnlineProvider = !providerLoading && providers.length > 0 && !providers.some((p) => p.online);
 
   // ---------- 初始化：模型目录、价格、历史复现 ----------
   useEffect(() => {
@@ -142,15 +228,43 @@ export default function GeneratePage() {
       .then((data) => {
         if (!data) return;
         setCatalog(data);
-        if (data.mainline.length && !data.mainline.includes(model)) setModel(data.mainline[0]);
-        if (data.image.length && !data.image.includes(params.imageModel)) {
-          const preferred = data.image.find((m) => m.includes("2.6-sunburst")) ?? data.image[0];
-          setParams((p) => ({ ...p, imageModel: preferred }));
-        }
       })
       .catch((err: Error) => setCatalogError(err.message));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 历史复现的供应商：上下文就绪后若 _provider 存在且与当前选择不同，切换过去（只应用一次）
+  useEffect(() => {
+    if (!fromRunProviderId || providerLoading) return;
+    if (!providers.some((p) => p.id === fromRunProviderId)) {
+      setFromRunProviderId(null);
+      return;
+    }
+    const target = fromRunProviderId;
+    setFromRunProviderId(null);
+    if (target !== selectedId) setSelectedId(target);
+  }, [fromRunProviderId, providers, selectedId, providerLoading, setSelectedId]);
+
+  // 当前供应商的模型列表变化时，校正图像模型 / 主模型，保证下拉框取值有效
+  useEffect(() => {
+    if (!catalog || !selectedProvider) return;
+    const models = selectedProvider.models?.length
+      ? selectedProvider.models
+      : providerMode === "gemini"
+        ? GEMINI_FALLBACK_MODELS
+        : providerMode === "grok"
+          ? GROK_FALLBACK_MODELS
+          : catalog.image ?? [];
+    if (models.length) {
+      setParams((p) => {
+        const next = pickProviderModel(p.imageModel, models, providerMode === "gemini");
+        return next === p.imageModel ? p : { ...p, imageModel: next };
+      });
+    }
+    if (providerMode === "responses") {
+      const mainline = selectedProvider.mainlineModels?.length ? selectedProvider.mainlineModels : catalog.mainline ?? [];
+      if (mainline.length) setModel((m) => (mainline.includes(m) ? m : mainline[0]));
+    }
+  }, [catalog, selectedProvider]);
 
   useEffect(() => {
     try {
@@ -169,6 +283,50 @@ export default function GeneratePage() {
     }
   }, [prices]);
 
+  // ---------- Images 兼容模式：把 Responses 专有的参数值归一化 ----------
+  useEffect(() => {
+    if (providerMode !== "images") return;
+    setParams((p) => {
+      const patch: Partial<GenParams> = {};
+      if (p.partialImages !== 0) patch.partialImages = 0;
+      if (p.background === "transparent") patch.background = "auto";
+      if (p.outputFormat === "svg") patch.outputFormat = "png";
+      const autoAction: GenParams["action"] = images.length > 0 ? "edit" : "generate";
+      if (p.action !== autoAction) patch.action = autoAction;
+      return Object.keys(patch).length > 0 ? { ...p, ...patch } : p;
+    });
+  }, [selectedProvider?.mode, images.length]);
+
+  // ---------- Gemini 模式：补齐 aspectRatio / imageSize 默认值，背景只支持 auto / transparent ----------
+  useEffect(() => {
+    if (providerMode !== "gemini") return;
+    setParams((p) => {
+      const patch: Partial<GenParams> = {};
+      if (!p.aspectRatio || !(GEMINI_ASPECT_RATIOS as readonly string[]).includes(p.aspectRatio)) {
+        patch.aspectRatio = "1:1";
+      }
+      if (!p.imageSize || !(GEMINI_IMAGE_SIZES as readonly string[]).includes(p.imageSize)) patch.imageSize = "2K";
+      if (p.background !== "auto" && p.background !== "transparent") patch.background = "auto";
+      return Object.keys(patch).length > 0 ? { ...p, ...patch } : p;
+    });
+  }, [selectedProvider?.mode]);
+
+  // ---------- Grok 模式：补齐并校验 aspectRatio / resolution / quality ----------
+  useEffect(() => {
+    if (providerMode !== "grok") return;
+    setParams((p) => {
+      const patch: Partial<GenParams> = {};
+      if (!p.aspectRatio || !(XAI_ASPECT_RATIOS as readonly string[]).includes(p.aspectRatio)) {
+        patch.aspectRatio = DEFAULT_GROK_ASPECT;
+      }
+      if (!p.resolution || !(XAI_RESOLUTIONS as readonly string[]).includes(p.resolution)) {
+        patch.resolution = DEFAULT_GROK_RESOLUTION;
+      }
+      if (!(XAI_QUALITIES as readonly string[]).includes(p.quality)) patch.quality = "auto";
+      return Object.keys(patch).length > 0 ? { ...p, ...patch } : p;
+    });
+  }, [selectedProvider?.mode]);
+
   // ?fromRun=<id> —— 从历史记录复现参数
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("fromRun");
@@ -185,63 +343,242 @@ export default function GeneratePage() {
           assets: Array<{ id: string; role: string; mime: string }>;
         };
         const req = data.request ?? {};
-        const tool = ((req.tools as Array<Record<string, unknown>> | undefined) ?? [])[0] ?? {};
-        setModel(data.run.model || DEFAULT_MODEL);
-        setPrompt(data.run.prompt || "");
-        setParams((p) => ({
-          ...p,
-          imageModel: String(tool.model ?? p.imageModel),
-          action: (tool.action as GenParams["action"]) ?? p.action,
-          size: String(tool.size ?? p.size),
-          quality: String(tool.quality ?? p.quality),
-          background: (tool.background as GenParams["background"]) ?? p.background,
-          outputFormat: (tool.output_format as GenParams["outputFormat"]) ?? p.outputFormat,
-          outputCompression: Number(tool.output_compression ?? p.outputCompression),
-          moderation: (tool.moderation as GenParams["moderation"]) ?? p.moderation,
-          partialImages: Number(tool.partial_images ?? p.partialImages),
-        }));
-
-        const input = req.input;
-        const parts = Array.isArray(input)
-          ? (((input[0] as Record<string, unknown>)?.content as Array<Record<string, unknown>>) ?? [])
-          : [];
-        const refs: RefImage[] = [];
-        for (const part of parts) {
-          const url = part.image_url;
-          if (typeof url !== "string") continue;
-          if (url.startsWith("asset://")) {
-            const assetId = url.slice("asset://".length);
-            const blobRes = await fetch(`/api/assets/${assetId}`);
-            if (!blobRes.ok) continue;
-            const blob = await blobRes.blob();
-            const dataUrl = await new Promise<string>((resolve) => {
-              const r = new FileReader();
-              r.onload = () => resolve(String(r.result));
-              r.readAsDataURL(blob);
-            });
-            const dims = await imageDims(dataUrl);
-            refs.push({ id: uid(), kind: "data", dataUrl, name: "历史参考图", ...dims });
-          } else {
-            refs.push({ id: uid(), kind: "url", url });
-          }
+        // 从历史请求里恢复供应商（服务端入库的 _provider）；等上下文就绪后由上面的 effect 应用
+        const providerFromHistory = req._provider;
+        if (typeof providerFromHistory === "string" && providerFromHistory) {
+          setFromRunProviderId(providerFromHistory);
         }
-        if (refs.length) setImages(refs);
+        const tools = req.tools as Array<Record<string, unknown>> | undefined;
+        // Gemini 历史请求：{ contents, generationConfig, _provider, _model }
+        const geminiRequest = Array.isArray(req.contents);
+        // Grok（xAI）历史请求：{ model, prompt, aspect_ratio, resolution, quality?, image/images, _provider, _model }
+        const grokRequest =
+          !geminiRequest &&
+          !Array.isArray(tools) &&
+          typeof req.prompt === "string" &&
+          (typeof req.aspect_ratio === "string" || typeof req.resolution === "string");
+        // Images 协议的历史请求：没有 tools，只有顶层 model 与 prompt
+        const imagesRequest =
+          !geminiRequest &&
+          !grokRequest &&
+          !Array.isArray(tools) &&
+          typeof req.model === "string" &&
+          typeof req.prompt === "string";
+        setModel(data.run.model || DEFAULT_MODEL);
+        setPrompt(data.run.prompt || String(req.prompt ?? ""));
+
+        if (geminiRequest) {
+          const contents = req.contents as Array<Record<string, unknown>>;
+          const parts = (contents[0]?.parts as Array<Record<string, unknown>> | undefined) ?? [];
+          const text = parts
+            .map((part) => (typeof part.text === "string" ? part.text : ""))
+            .filter(Boolean)
+            .join("\n");
+          const generationConfig = (req.generationConfig as Record<string, unknown> | undefined) ?? {};
+          const imageConfig = (generationConfig.imageConfig as Record<string, unknown> | undefined) ?? {};
+          const refs: RefImage[] = [];
+          for (const part of parts) {
+            const inline = (part.inline_data ?? part.inlineData) as Record<string, unknown> | undefined;
+            if (inline && typeof inline === "object") {
+              const mime =
+                typeof inline.mime_type === "string"
+                  ? inline.mime_type
+                  : typeof inline.mimeType === "string"
+                    ? inline.mimeType
+                    : "image/png";
+              let raw = typeof inline.data === "string" ? inline.data : "";
+              if (!raw) continue;
+              if (raw.startsWith("asset://")) {
+                const assetId = raw.slice("asset://".length);
+                const blobRes = await fetch(`/api/assets/${assetId}`);
+                if (!blobRes.ok) continue;
+                const blob = await blobRes.blob();
+                raw = await new Promise<string>((resolve) => {
+                  const r = new FileReader();
+                  r.onload = () => resolve(String(r.result));
+                  r.readAsDataURL(blob);
+                });
+              } else if (!raw.startsWith("data:")) {
+                raw = `data:${mime};base64,${raw}`;
+              }
+              const dims = await imageDims(raw);
+              refs.push({ id: uid(), kind: "data", dataUrl: raw, name: "历史参考图", ...dims });
+              continue;
+            }
+            const fileData = (part.file_data ?? part.fileData) as Record<string, unknown> | undefined;
+            const fileUri =
+              typeof fileData?.file_uri === "string"
+                ? fileData.file_uri
+                : typeof fileData?.fileUri === "string"
+                  ? fileData.fileUri
+                  : typeof part.file_uri === "string"
+                    ? part.file_uri
+                    : "";
+            if (fileUri) refs.push({ id: uid(), kind: "url", url: fileUri });
+          }
+          if (text) setPrompt(text);
+          setParams((p) => ({
+            ...p,
+            imageModel: String(req._model ?? p.imageModel),
+            aspectRatio: imageConfig.aspectRatio ? String(imageConfig.aspectRatio) : p.aspectRatio ?? "1:1",
+            imageSize: imageConfig.imageSize ? String(imageConfig.imageSize) : p.imageSize ?? "2K",
+            background: imageConfig.background === "transparent" ? "transparent" : p.background,
+          }));
+          if (refs.length) setImages(refs);
+        } else if (grokRequest) {
+          const rawRefs: unknown[] = [];
+          if (Array.isArray(req.images)) rawRefs.push(...(req.images as unknown[]));
+          if (req.image !== undefined && req.image !== null) rawRefs.push(req.image);
+          const refs: RefImage[] = [];
+          for (const raw of rawRefs) {
+            let ref = "";
+            if (typeof raw === "string") ref = raw;
+            else if (raw && typeof raw === "object") {
+              const obj = raw as Record<string, unknown>;
+              ref = String(obj.url ?? obj.image_url ?? "");
+            }
+            if (!ref) continue;
+            if (ref.startsWith("asset://")) {
+              const assetId = ref.slice("asset://".length);
+              const blobRes = await fetch(`/api/assets/${assetId}`);
+              if (!blobRes.ok) continue;
+              const blob = await blobRes.blob();
+              const dataUrl = await new Promise<string>((resolve) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result));
+                r.readAsDataURL(blob);
+              });
+              const dims = await imageDims(dataUrl);
+              refs.push({ id: uid(), kind: "data", dataUrl, name: "历史参考图", ...dims });
+            } else if (ref.startsWith("data:")) {
+              const dims = await imageDims(ref);
+              refs.push({ id: uid(), kind: "data", dataUrl: ref, name: "历史参考图", ...dims });
+            } else if (/^https?:\/\//i.test(ref)) {
+              refs.push({ id: uid(), kind: "url", url: ref });
+            }
+          }
+          if (typeof req.prompt === "string" && req.prompt) setPrompt(req.prompt);
+          setParams((p) => ({
+            ...p,
+            imageModel: String(req._model ?? req.model ?? p.imageModel),
+            aspectRatio:
+              typeof req.aspect_ratio === "string" ? req.aspect_ratio : p.aspectRatio ?? DEFAULT_GROK_ASPECT,
+            resolution:
+              typeof req.resolution === "string" ? req.resolution : p.resolution ?? DEFAULT_GROK_RESOLUTION,
+            quality: typeof req.quality === "string" ? req.quality : p.quality,
+          }));
+          if (refs.length) setImages(refs.slice(0, 5));
+        } else if (imagesRequest) {
+          const rawRefs = Array.isArray(req.images)
+            ? (req.images as unknown[])
+            : Array.isArray(req.image)
+              ? (req.image as unknown[])
+              : req.image && typeof req.image === "object"
+                ? [req.image]
+                : typeof req.image === "string"
+                  ? [req.image]
+                  : [];
+          const refs: RefImage[] = [];
+          for (const raw of rawRefs) {
+            let ref = "";
+            if (typeof raw === "string") ref = raw;
+            else if (raw && typeof raw === "object") {
+              const obj = raw as Record<string, unknown>;
+              ref = String(obj.url ?? obj.image_url ?? obj.dataUrl ?? obj.data_url ?? "");
+            }
+            if (!ref) continue;
+            if (ref.startsWith("asset://")) {
+              const assetId = ref.slice("asset://".length);
+              const blobRes = await fetch(`/api/assets/${assetId}`);
+              if (!blobRes.ok) continue;
+              const blob = await blobRes.blob();
+              const dataUrl = await new Promise<string>((resolve) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result));
+                r.readAsDataURL(blob);
+              });
+              const dims = await imageDims(dataUrl);
+              refs.push({ id: uid(), kind: "data", dataUrl, name: "历史参考图", ...dims });
+            } else if (ref.startsWith("data:")) {
+              const dims = await imageDims(ref);
+              refs.push({ id: uid(), kind: "data", dataUrl: ref, name: "历史参考图", ...dims });
+            } else if (/^https?:\/\//i.test(ref)) {
+              refs.push({ id: uid(), kind: "url", url: ref });
+            }
+          }
+          setParams((p) => ({
+            ...p,
+            imageModel: String(req.model ?? p.imageModel),
+            action: refs.length > 0 ? "edit" : "generate",
+            size: String(req.size ?? p.size),
+            quality: String(req.quality ?? p.quality),
+            background: (req.background as GenParams["background"]) ?? p.background,
+            outputFormat: (req.output_format as GenParams["outputFormat"]) ?? p.outputFormat,
+            outputCompression: Number(req.output_compression ?? p.outputCompression),
+            moderation: (req.moderation as GenParams["moderation"]) ?? p.moderation,
+            partialImages: 0,
+            frameCount: req.frame_count !== undefined ? Number(req.frame_count) : p.frameCount,
+            frameDurationMs: req.frame_duration_ms !== undefined ? Number(req.frame_duration_ms) : p.frameDurationMs,
+          }));
+          if (refs.length) setImages(refs);
+        } else {
+          const tool = (tools ?? [])[0] ?? {};
+          setParams((p) => ({
+            ...p,
+            imageModel: String(tool.model ?? p.imageModel),
+            action: (tool.action as GenParams["action"]) ?? p.action,
+            size: String(tool.size ?? p.size),
+            quality: String(tool.quality ?? p.quality),
+            background: (tool.background as GenParams["background"]) ?? p.background,
+            outputFormat: (tool.output_format as GenParams["outputFormat"]) ?? p.outputFormat,
+            outputCompression: Number(tool.output_compression ?? p.outputCompression),
+            moderation: (tool.moderation as GenParams["moderation"]) ?? p.moderation,
+            partialImages: Number(tool.partial_images ?? p.partialImages),
+          }));
+
+          const input = req.input;
+          const parts = Array.isArray(input)
+            ? (((input[0] as Record<string, unknown>)?.content as Array<Record<string, unknown>>) ?? [])
+            : [];
+          const refs: RefImage[] = [];
+          for (const part of parts) {
+            const url = part.image_url;
+            if (typeof url !== "string") continue;
+            if (url.startsWith("asset://")) {
+              const assetId = url.slice("asset://".length);
+              const blobRes = await fetch(`/api/assets/${assetId}`);
+              if (!blobRes.ok) continue;
+              const blob = await blobRes.blob();
+              const dataUrl = await new Promise<string>((resolve) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result));
+                r.readAsDataURL(blob);
+              });
+              const dims = await imageDims(dataUrl);
+              refs.push({ id: uid(), kind: "data", dataUrl, name: "历史参考图", ...dims });
+            } else {
+              refs.push({ id: uid(), kind: "url", url });
+            }
+          }
+          if (refs.length) setImages(refs);
+        }
 
         // 把历史里的输出图直接显示在结果区，方便“复现”时对照
         const outputAsset = data.assets.find((a) => a.role === "output");
         const outputCall = ((data.response?.output as Array<Record<string, unknown>> | undefined) ?? []).find(
           (item) => item.type === "image_generation_call",
         );
-        if (outputAsset && outputCall) {
+        if (outputAsset) {
           setResult({
             runId: data.run.id,
             text: "",
             asset: { id: outputAsset.id, url: `/api/assets/${outputAsset.id}`, mime: outputAsset.mime },
-            revisedPrompt: (outputCall.revised_prompt as string | null) ?? null,
-            size: (outputCall.size as string | null) ?? null,
-            quality: (outputCall.quality as string | null) ?? null,
+            revisedPrompt: (outputCall?.revised_prompt as string | null) ?? null,
+            size: (outputCall?.size as string | null) ?? null,
+            quality: (outputCall?.quality as string | null) ?? null,
             usage: data.usage ?? null,
-            status: String(outputCall.status ?? "completed"),
+            status: String(outputCall?.status ?? "completed"),
+            remoteUrl: null,
           });
           setStatusText("已从历史载入结果");
         }
@@ -251,11 +588,25 @@ export default function GeneratePage() {
     })();
   }, []);
 
-  const addFiles = useCallback(async (files: FileList | File[]) => {
+  async function addFiles(files: FileList | File[]) {
     const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
     if (list.length === 0) return;
+    const remaining = maxRefImages - images.length;
+    if (remaining <= 0) {
+      setError({
+        message: grokMode ? `Grok 编辑最多 ${maxRefImages} 张参考图` : `参考图最多 ${maxRefImages} 张`,
+        code: "too_many_images",
+      });
+      return;
+    }
+    if (list.length > remaining) {
+      setError({
+        message: `参考图最多 ${maxRefImages} 张，只添加了前 ${remaining} 张`,
+        code: "too_many_images",
+      });
+    }
     const next: RefImage[] = [];
-    for (const file of list.slice(0, 16)) {
+    for (const file of list.slice(0, remaining)) {
       try {
         const dataUrl = await fileToDataUrl(file);
         const dims = await imageDims(dataUrl);
@@ -264,31 +615,42 @@ export default function GeneratePage() {
         /* skip */
       }
     }
-    setImages((prev) => [...prev, ...next].slice(0, 16));
-  }, []);
+    setImages((prev) => [...prev, ...next].slice(0, maxRefImages));
+  }
 
   async function addUrl() {
     const url = urlDraft.trim();
     if (!url) return;
+    if (images.length >= maxRefImages) {
+      setError({
+        message: grokMode ? `Grok 编辑最多 ${maxRefImages} 张参考图` : `参考图最多 ${maxRefImages} 张`,
+        code: "too_many_images",
+      });
+      return;
+    }
     if (!/^https?:\/\//i.test(url) && !url.startsWith("data:image/")) {
       setError({ message: "图片 URL 需要以 http(s):// 开头，或直接上传本地文件", code: "invalid_image_url" });
       return;
     }
-    const dims = url.startsWith("data:") ? await imageDims(url) : await imageDims(url);
+    const dims = await imageDims(url);
     const item: RefImage = { id: uid(), kind: "url", url, width: dims.width, height: dims.height };
-    setImages((prev) => [...prev, item].slice(0, 16));
+    setImages((prev) => [...prev, item].slice(0, maxRefImages));
     setUrlDraft("");
   }
 
   function addFileId() {
     const id = fileIdDraft.trim();
     if (!id) return;
+    if (images.length >= maxRefImages) {
+      setError({ message: `参考图最多 ${maxRefImages} 张`, code: "too_many_images" });
+      return;
+    }
     if (!/^file-/.test(id)) {
       setError({ message: "file_id 通常以 file- 开头", code: "invalid_file_id" });
       return;
     }
     const item: RefImage = { id: uid(), kind: "file", fileId: id, name: id };
-    setImages((prev) => [...prev, item].slice(0, 16));
+    setImages((prev) => [...prev, item].slice(0, maxRefImages));
     setFileIdDraft("");
   }
 
@@ -299,6 +661,7 @@ export default function GeneratePage() {
     () => ({
       model,
       prompt,
+      provider: selectedId || undefined,
       images: images.map<ImageRef>((img) => {
         const meta = { name: img.name, width: img.width, height: img.height };
         if (img.kind === "url") return { kind: "url", url: img.url ?? "", ...meta };
@@ -311,22 +674,26 @@ export default function GeneratePage() {
         outputCompression: params.outputCompression,
       },
     }),
-    [model, prompt, images, params, effectiveSize],
+    [model, prompt, selectedId, images, params, effectiveSize],
   );
 
   const previewBody = useMemo(() => {
     try {
+      if (geminiMode) return buildGeminiRequest(payload);
+      if (grokMode) return buildGrokRequest(payload);
+      if (imagesMode) return buildImagesRequest(payload);
       return buildGenerateRequest({ ...payload, stream: params.partialImages > 0 });
     } catch {
       return null;
     }
-  }, [payload, params.partialImages]);
+  }, [geminiMode, grokMode, imagesMode, payload, params.partialImages]);
 
   function resetResult() {
     setResult(null);
     setError(null);
     setPartial(null);
     setPartialCount(0);
+    setTaskInfo(null);
     setStatusText("");
   }
 
@@ -337,7 +704,25 @@ export default function GeneratePage() {
       setError({ message: "请先写提示词", code: "empty_prompt" });
       return;
     }
-    if (sizeMode === "custom" && sizeIssue) {
+    if (geminiMode && images.some((img) => img.kind === "file")) {
+      setError({
+        message: "Gemini 供应商不支持 file_id 参考图：请移除该参考图，或改用图片 URL / 本地上传",
+        code: "invalid_image_ref",
+      });
+      return;
+    }
+    if (grokMode && images.some((img) => img.kind === "file")) {
+      setError({
+        message: "Grok 供应商不支持 file_id 参考图：请移除该参考图，或改用图片 URL / 本地上传",
+        code: "invalid_image_ref",
+      });
+      return;
+    }
+    if (grokMode && images.length > maxRefImages) {
+      setError({ message: `Grok 编辑最多 ${maxRefImages} 张参考图`, code: "too_many_images" });
+      return;
+    }
+    if (!geminiMode && !grokMode && sizeMode === "custom" && sizeIssue) {
       setError({ message: `自定义尺寸不合法：${sizeIssue}`, code: "invalid_size" });
       return;
     }
@@ -369,10 +754,11 @@ export default function GeneratePage() {
         return;
       }
 
-      setStatusText("已提交，等待生成…");
+      setStatusText(imagesMode ? "已提交，等待异步任务…" : "已提交，等待生成…");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let lastTask: TaskInfo | null = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -397,7 +783,23 @@ export default function GeneratePage() {
           }
           const type = String(evt.type ?? "");
           if (type === "start") {
-            setStatusText("生成中…");
+            setStatusText(imagesMode ? "任务已创建，等待轮询…" : "生成中…");
+          } else if (type === "progress") {
+            // Images 兼容模式：异步任务的轮询进度（status 可能是 queued / in_progress / processing）
+            const status = String(evt.status ?? "");
+            const progressRaw = evt.progress;
+            const info: TaskInfo = {
+              taskId: String(evt.taskId ?? ""),
+              status,
+              progress: typeof progressRaw === "number" ? progressRaw : null,
+            };
+            lastTask = info;
+            setTaskInfo(info);
+            const statusLabel =
+              status === "queued" ? "排队中" : status === "in_progress" || status === "processing" ? "生成中" : status || "生成中";
+            const pct = info.progress !== null ? ` · ${Math.round(info.progress)}%` : "";
+            const msg = String(evt.message ?? "").trim();
+            setStatusText(`${statusLabel}${pct}${msg ? ` · ${msg}` : ""}`);
           } else if (type === "partial") {
             const b64 = String(evt.b64 ?? "");
             if (b64) {
@@ -416,10 +818,21 @@ export default function GeneratePage() {
               quality: (evt.quality as string | null) ?? null,
               usage: (evt.usage as UsageLike | null) ?? null,
               status: String(evt.status ?? "completed"),
+              remoteUrl: (evt.remoteUrl as string | null | undefined) ?? null,
+              taskId: lastTask?.taskId || null,
+              provider:
+                (evt.provider as GenResult["provider"]) ??
+                (selectedProvider
+                  ? { id: selectedProvider.id, label: selectedProvider.label, mode: selectedProvider.mode }
+                  : null),
+              gemini: (evt.gemini as GenResult["gemini"]) ?? null,
+              grok: (evt.grok as GenResult["grok"]) ?? null,
             });
+            setTaskInfo(null);
             setStatusText("完成");
           } else if (type === "error") {
             setError(evt.error as UiError);
+            setTaskInfo(null);
             setStatusText("失败");
           }
         }
@@ -439,6 +852,7 @@ export default function GeneratePage() {
   function cancel() {
     abortRef.current?.abort();
     setRunning(false);
+    setTaskInfo(null);
     setStatusText("已取消");
   }
 
@@ -457,25 +871,87 @@ export default function GeneratePage() {
   }
 
   const cost = result?.usage ? imageGenCost(result.usage, prices) : null;
-  const shownImage = partial ?? result?.asset?.url ?? null;
-  const mainlineOptions = catalog?.mainline ?? [DEFAULT_MODEL];
-  const imageOptions = catalog?.image ?? [NEXT_IMAGE_HOST];
+  const shownImage = partial ?? result?.asset?.url ?? result?.remoteUrl ?? null;
+  // 模型选项按当前供应商：provider.models / provider.mainlineModels，旧服务端回退 catalog
+  const providerImageModels = selectedProvider?.models?.length
+    ? selectedProvider.models
+    : geminiMode
+      ? GEMINI_FALLBACK_MODELS
+      : grokMode
+        ? GROK_FALLBACK_MODELS
+        : catalog?.image ?? [];
+  const providerMainlineModels = selectedProvider?.mainlineModels?.length
+    ? selectedProvider.mainlineModels
+    : catalog?.mainline ?? [];
+  const imageOptions = providerImageModels.length ? providerImageModels : [NEXT_IMAGE_HOST];
+  const mainlineOptions = providerMainlineModels.length ? providerMainlineModels : [DEFAULT_MODEL];
+  const outputFormatOptions = imagesMode ? OUTPUT_FORMATS.filter((f) => f !== "svg") : OUTPUT_FORMATS;
 
   return (
     <div className="page">
       <header className="page-head">
         <div>
-          <div className="eyebrow">Responses API · image_generation</div>
+          <div className="eyebrow">
+            {geminiMode
+              ? "Gemini · Nano Banana"
+              : grokMode
+                ? "Grok · xAI Images"
+                : imagesMode
+                  ? "OpenAI Images 兼容 · 异步任务"
+                  : "Responses API · image_generation"}
+          </div>
           <h1 className="page-title">生成 / 编辑图像</h1>
           <p className="page-sub">
-            主模型决定理解与改写，<span className="mono">tools[].model</span> 决定画图。支持参考图编辑、实时过程图与完整参数面板。
+            {geminiMode ? (
+              <>
+                Gemini 图像生成：用 <span className="mono">aspectRatio</span> /{" "}
+                <span className="mono">imageSize</span> 控制画幅，参考图走 <span className="mono">inline_data</span>（URL 由服务端先下载）。
+              </>
+            ) : grokMode ? (
+              <>
+                Grok（xAI）同步生图：用 <span className="mono">aspectRatio</span> /{" "}
+                <span className="mono">resolution</span> / <span className="mono">quality</span> 控制画幅；编辑时参考图最多 5 张。
+              </>
+            ) : imagesMode ? (
+              <>
+                提交任务 → 轮询 <span className="mono">task_id</span> → 取图片 URL；支持多参考图编辑；2.6 模型支持 GIF。
+              </>
+            ) : (
+              <>
+                主模型决定理解与改写，<span className="mono">tools[].model</span> 决定画图。支持参考图编辑、实时过程图与完整参数面板。
+              </>
+            )}
           </p>
         </div>
         <div className="row wrap">
           <span className="badge">{catalog?.source === "api" ? "模型目录已同步" : "模型目录（离线兜底）"}</span>
-          <span className="badge badge-info mono">/v1/responses</span>
+          {providerLoading ? (
+            <span className="badge">
+              <span className="spinner" />
+              正在检测供应商…
+            </span>
+          ) : providerError ? (
+            <span className="badge badge-danger">{providerError}</span>
+          ) : null}
+          <span className="badge badge-info mono">{endpoint}</span>
         </div>
       </header>
+
+      {providerLoading ? (
+        <div className="hint" style={{ marginBottom: 18 }}>
+          正在检测供应商…
+        </div>
+      ) : providerError ? (
+        <div className="row wrap" style={{ marginBottom: 18, gap: 8 }}>
+          <span className="badge badge-danger">供应商检测失败</span>
+          <span className="hint">{providerError}</span>
+        </div>
+      ) : noOnlineProvider ? (
+        <div className="row wrap" style={{ marginBottom: 18, gap: 8 }}>
+          <span className="badge badge-warn">没有在线的生图供应商</span>
+          <span className="hint">当前没有在线的生图供应商，提交会失败。</span>
+        </div>
+      ) : null}
 
       <div className="split">
         {/* ------------------------------ 左：控制区 ------------------------------ */}
@@ -523,9 +999,14 @@ export default function GeneratePage() {
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">
-                参考图 <span className="badge">{images.length} / 16</span>
+                参考图 <span className="badge">{images.length} / {maxRefImages}</span>
               </h2>
-              <button type="button" className="btn btn-sm" onClick={() => fileInput.current?.click()} disabled={images.length >= 16}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => fileInput.current?.click()}
+                disabled={images.length >= maxRefImages}
+              >
                 上传本地图片
               </button>
             </div>
@@ -587,20 +1068,41 @@ export default function GeneratePage() {
                   添加
                 </button>
               </div>
-              <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                <input
-                  className="input mono"
-                  value={fileIdDraft}
-                  onChange={(e) => setFileIdDraft(e.target.value)}
-                  placeholder="file-… 已有 File ID（可选）"
-                />
-                <button type="button" className="btn" onClick={addFileId} disabled={!fileIdDraft.trim()}>
-                  添加
-                </button>
-              </div>
+              {imagesMode || geminiMode || grokMode ? null : (
+                <div className="row" style={{ gap: 8, marginTop: 8 }}>
+                  <input
+                    className="input mono"
+                    value={fileIdDraft}
+                    onChange={(e) => setFileIdDraft(e.target.value)}
+                    placeholder="file-… 已有 File ID（可选）"
+                  />
+                  <button type="button" className="btn" onClick={addFileId} disabled={!fileIdDraft.trim()}>
+                    添加
+                  </button>
+                </div>
+              )}
               <div className="hint" style={{ marginTop: 10 }}>
-                参考图会作为 <span className="mono">input_image</span> 传给模型。有参考图时 <span className="mono">action</span> 会自动落到
-                edit。
+                {grokMode ? (
+                  <>
+                    Grok 编辑最多 5 张参考图，多图时提示词用 <span className="mono">{"<IMAGE_0>"}</span>、
+                    <span className="mono">{"<IMAGE_1>"}</span> 指代；不支持 file_id。
+                  </>
+                ) : geminiMode ? (
+                  <>
+                    参考图会作为 <span className="mono">inline_data</span> 内联（data URL 直传；公网 URL 由服务端先下载再内联）；Gemini
+                    不支持 file_id 参考图。
+                  </>
+                ) : imagesMode ? (
+                  <>
+                    参考图以 JSON 传图：<span className="mono">data URL</span> 或公网 <span className="mono">URL</span>；有参考图自动走{" "}
+                    <span className="mono">/images/edits</span>。
+                  </>
+                ) : (
+                  <>
+                    参考图会作为 <span className="mono">input_image</span> 传给模型。有参考图时 <span className="mono">action</span>{" "}
+                    会自动落到 edit。
+                  </>
+                )}
               </div>
             </div>
           </section>
@@ -608,27 +1110,53 @@ export default function GeneratePage() {
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">生成参数</h2>
-              <span className="badge mono">{params.imageModel}</span>
+              <div className="row wrap" style={{ gap: 8, justifyContent: "flex-end" }}>
+                <span className="badge mono">{params.imageModel}</span>
+              </div>
             </div>
             <div className="panel-body">
-              <div className="field">
-                <label className="label" htmlFor="mainline">
-                  主模型 <span className="opt">Responses API 的 model</span>
-                </label>
-                <select id="mainline" className="select mono" value={model} onChange={(e) => setModel(e.target.value)}>
-                  {mainlineOptions.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-                {catalogError ? <div className="hint">模型目录获取失败：{catalogError}</div> : null}
+              <div className="hint" style={{ marginBottom: 16 }}>
+                供应商在右上角切换（当前：
+                <span className="mono">
+                  {selectedProvider ? `${selectedProvider.label} · ${selectedProvider.mode}` : "未选择"}
+                </span>
+                ）。
               </div>
+
+              {geminiMode || grokMode ? null : imagesMode ? (
+                <div className="field" style={{ marginTop: 16 }}>
+                  <label className="label">
+                    主模型 <span className="opt">兼容接口不需要</span>
+                  </label>
+                  <div className="hint">
+                    兼容接口不需要主模型：请求直接发往 图像模型 + 端点 <span className="mono">{endpoint}</span>。
+                  </div>
+                  {catalogError ? <div className="hint">模型目录获取失败：{catalogError}</div> : null}
+                </div>
+              ) : (
+                <div className="field" style={{ marginTop: 16 }}>
+                  <label className="label" htmlFor="mainline">
+                    主模型 <span className="opt">{selectedProvider?.label ?? "Responses"} 的 model</span>
+                  </label>
+                  <select id="mainline" className="select mono" value={model} onChange={(e) => setModel(e.target.value)}>
+                    {mainlineOptions.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                    {mainlineOptions.includes(model) ? null : <option value={model}>{model}</option>}
+                  </select>
+                  {catalogError ? <div className="hint">模型目录获取失败：{catalogError}</div> : null}
+                </div>
+              )}
 
               <div className="grid-2" style={{ marginTop: 16 }}>
                 <div className="field">
                   <label className="label" htmlFor="imageModel">
-                    图像模型 <span className="opt">tools[].model</span>
+                    图像模型{" "}
+                    <span className="opt">
+                      {geminiMode ? "Gemini 的 model" : grokMode ? "Grok 的 model" : imagesMode ? "请求里的 model" : "tools[].model"}
+                    </span>
                   </label>
                   <select
                     id="imageModel"
@@ -641,28 +1169,148 @@ export default function GeneratePage() {
                         {m}
                       </option>
                     ))}
+                    {imageOptions.includes(params.imageModel) ? null : <option value={params.imageModel}>{params.imageModel}</option>}
                   </select>
                 </div>
-                <div className="field">
-                  <label className="label" htmlFor="action">
-                    action
-                  </label>
-                  <select
-                    id="action"
-                    className="select mono"
-                    value={params.action}
-                    onChange={(e) => setParams((p) => ({ ...p, action: e.target.value as GenParams["action"] }))}
-                  >
-                    <option value="auto">auto</option>
-                    <option value="generate">generate</option>
-                    <option value="edit">edit</option>
-                  </select>
-                </div>
+                {imagesMode || geminiMode || grokMode ? null : (
+                  <div className="field">
+                    <label className="label" htmlFor="action">
+                      action
+                    </label>
+                    <select
+                      id="action"
+                      className="select mono"
+                      value={params.action}
+                      onChange={(e) => setParams((p) => ({ ...p, action: e.target.value as GenParams["action"] }))}
+                    >
+                      <option value="auto">auto</option>
+                      <option value="generate">generate</option>
+                      <option value="edit">edit</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
-              <div className="grid-2" style={{ marginTop: 16 }}>
-                <div className="field">
-                  <label className="label" htmlFor="sizeMode">
+              {geminiMode ? (
+                <>
+                  <div className="grid-2" style={{ marginTop: 16 }}>
+                    <div className="field">
+                      <label className="label" htmlFor="aspectRatio">
+                        宽高比 aspectRatio
+                      </label>
+                      <select
+                        id="aspectRatio"
+                        className="select mono"
+                        value={params.aspectRatio ?? "1:1"}
+                        onChange={(e) => setParams((p) => ({ ...p, aspectRatio: e.target.value }))}
+                      >
+                        {GEMINI_ASPECT_RATIOS.map((ratio) => (
+                          <option key={ratio} value={ratio}>
+                            {ratio}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="imageSize">
+                        分辨率 imageSize
+                      </label>
+                      <select
+                        id="imageSize"
+                        className="select mono"
+                        value={params.imageSize ?? "2K"}
+                        onChange={(e) => setParams((p) => ({ ...p, imageSize: e.target.value }))}
+                      >
+                        {GEMINI_IMAGE_SIZES.map((size) => (
+                          <option key={size} value={size}>
+                            {size}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="hint">8K 仅部分模型支持，4K+ 更慢更贵</div>
+                    </div>
+                  </div>
+                  <div className="field" style={{ marginTop: 16 }}>
+                    <label className="label" htmlFor="geminiBackground">
+                      背景 background
+                    </label>
+                    <select
+                      id="geminiBackground"
+                      className="select mono"
+                      value={params.background === "transparent" ? "transparent" : "auto"}
+                      onChange={(e) =>
+                        setParams((p) => ({ ...p, background: e.target.value as GenParams["background"] }))
+                      }
+                    >
+                      <option value="auto">auto</option>
+                      <option value="transparent">transparent</option>
+                    </select>
+                    <div className="hint">transparent 生成原生透明 PNG（Banana 3 支持）</div>
+                  </div>
+                </>
+              ) : grokMode ? (
+                <>
+                  <div className="grid-2" style={{ marginTop: 16 }}>
+                    <div className="field">
+                      <label className="label" htmlFor="grokAspectRatio">
+                        宽高比 aspectRatio
+                      </label>
+                      <select
+                        id="grokAspectRatio"
+                        className="select mono"
+                        value={params.aspectRatio ?? DEFAULT_GROK_ASPECT}
+                        onChange={(e) => setParams((p) => ({ ...p, aspectRatio: e.target.value }))}
+                      >
+                        {XAI_ASPECT_RATIOS.map((ratio) => (
+                          <option key={ratio} value={ratio}>
+                            {ratio}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="grokResolution">
+                        分辨率 resolution
+                      </label>
+                      <select
+                        id="grokResolution"
+                        className="select mono"
+                        value={params.resolution ?? DEFAULT_GROK_RESOLUTION}
+                        onChange={(e) => setParams((p) => ({ ...p, resolution: e.target.value }))}
+                      >
+                        {XAI_RESOLUTIONS.map((resolution) => (
+                          <option key={resolution} value={resolution}>
+                            {resolution}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="hint">1.5k / 2k 更贵</div>
+                    </div>
+                  </div>
+                  <div className="field" style={{ marginTop: 16 }}>
+                    <label className="label" htmlFor="grokQuality">
+                      质量 quality
+                    </label>
+                    <select
+                      id="grokQuality"
+                      className="select mono"
+                      value={(XAI_QUALITIES as readonly string[]).includes(params.quality) ? params.quality : "auto"}
+                      onChange={(e) => setParams((p) => ({ ...p, quality: e.target.value }))}
+                    >
+                      {XAI_QUALITIES.map((q) => (
+                        <option key={q} value={q}>
+                          {q}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="hint">仅 grok-imagine-image-2.0 支持</div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="grid-2" style={{ marginTop: 16 }}>
+                    <div className="field">
+                      <label className="label" htmlFor="sizeMode">
                     尺寸
                   </label>
                   <select
@@ -716,6 +1364,7 @@ export default function GeneratePage() {
                       </option>
                     ))}
                   </select>
+                  <div className="hint">xhigh / max 只有 2.5 / 2.6 模型支持</div>
                 </div>
               </div>
 
@@ -732,8 +1381,9 @@ export default function GeneratePage() {
                   >
                     <option value="auto">auto</option>
                     <option value="opaque">opaque</option>
-                    <option value="transparent">transparent</option>
+                    {imagesMode ? null : <option value="transparent">transparent</option>}
                   </select>
+                  {imagesMode ? <div className="hint">兼容接口不支持 transparent</div> : null}
                 </div>
                 <div className="field">
                   <label className="label" htmlFor="format">
@@ -745,12 +1395,13 @@ export default function GeneratePage() {
                     value={params.outputFormat}
                     onChange={(e) => setParams((p) => ({ ...p, outputFormat: e.target.value as GenParams["outputFormat"] }))}
                   >
-                    {OUTPUT_FORMATS.map((f) => (
+                    {outputFormatOptions.map((f) => (
                       <option key={f} value={f}>
                         {f}
                       </option>
                     ))}
                   </select>
+                  {imagesMode ? <div className="hint">兼容接口暂无 SVG，会返回 PNG</div> : null}
                 </div>
                 <div className="field">
                   <label className="label" htmlFor="moderation">
@@ -786,22 +1437,33 @@ export default function GeneratePage() {
                   <div className="hint">仅 jpeg / webp 生效</div>
                 </div>
                 <div className="field">
-                  <label className="label">
-                    过程图 partial_images <span className="opt">{params.partialImages}</span>
-                  </label>
-                  <div className="tabs">
-                    {[0, 1, 2, 3].map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        className={`tab${params.partialImages === n ? " active" : ""}`}
-                        onClick={() => setParams((p) => ({ ...p, partialImages: n }))}
-                      >
-                        {n}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="hint">每张过程图会在流式事件里返回，实时显示在右侧</div>
+                  {imagesMode ? (
+                    <>
+                      <label className="label">
+                        过程图 partial_images <span className="opt">不支持</span>
+                      </label>
+                      <div className="hint">兼容接口不支持过程图</div>
+                    </>
+                  ) : (
+                    <>
+                      <label className="label">
+                        过程图 partial_images <span className="opt">{params.partialImages}</span>
+                      </label>
+                      <div className="tabs">
+                        {[0, 1, 2, 3].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            className={`tab${params.partialImages === n ? " active" : ""}`}
+                            onClick={() => setParams((p) => ({ ...p, partialImages: n }))}
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="hint">每张过程图会在流式事件里返回，实时显示在右侧</div>
+                    </>
+                  )}
                 </div>
               </div>
               {params.outputFormat === "gif" ? (
@@ -836,10 +1498,14 @@ export default function GeneratePage() {
                     />
                   </div>
                   <div className="hint" style={{ gridColumn: "1 / -1" }}>
-                    GIF 不支持过程图与自定义压缩；帧尺寸 × 帧数不能超过 3840px 画布，1024×1024 建议只用 2–4 帧。
+                    {imagesMode
+                      ? "GIF 仅 2.6 模型支持；不支持过程图与自定义压缩；帧尺寸 × 帧数不能超过 3840px 画布，1024×1024 建议只用 2–4 帧。"
+                      : "GIF 不支持过程图与自定义压缩；帧尺寸 × 帧数不能超过 3840px 画布，1024×1024 建议只用 2–4 帧。"}
                   </div>
                 </div>
               ) : null}
+                </>
+              )}
             </div>
           </section>
 
@@ -943,12 +1609,31 @@ export default function GeneratePage() {
                 </div>
               ) : null}
 
+              {taskInfo ? (
+                <div className="row wrap" style={{ marginTop: 10, gap: 8 }}>
+                  {taskInfo.taskId ? <span className="badge mono">task {shortTaskId(taskInfo.taskId)}</span> : null}
+                  <span className="tag">{taskInfo.status || "processing"}</span>
+                  {taskInfo.progress !== null ? <span className="tag">{Math.round(taskInfo.progress)}%</span> : null}
+                </div>
+              ) : null}
+
               {result ? (
                 <div className="row wrap" style={{ marginTop: 14, gap: 8 }}>
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void download()}>
-                    下载图片
-                  </button>
-                  {result.asset ? <CopyButton text={result.asset.url} label="复制图片链接" /> : null}
+                  {result.asset ? (
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => void download()}>
+                      下载图片
+                    </button>
+                  ) : null}
+                  {result.asset ? (
+                    <CopyButton text={result.asset.url} label="复制图片链接" />
+                  ) : result.remoteUrl ? (
+                    <CopyButton text={result.remoteUrl} label="复制图片链接" />
+                  ) : null}
+                  {result.remoteUrl && !result.asset ? (
+                    <a className="btn btn-sm" href={result.remoteUrl} target="_blank" rel="noreferrer">
+                      在新标签页打开
+                    </a>
+                  ) : null}
                   <button type="button" className="btn btn-sm" onClick={() => void submit()} disabled={running}>
                     再生成一次
                   </button>
@@ -962,9 +1647,42 @@ export default function GeneratePage() {
             {result ? (
               <div className="panel-foot">
                 <div className="row wrap" style={{ gap: 8 }}>
-                  {result.size ? <span className="tag">{result.size}</span> : null}
+                  {result.size && !geminiMode && !grokMode ? <span className="tag">{result.size}</span> : null}
                   {result.quality ? <span className="tag">quality: {result.quality}</span> : null}
+                  {geminiMode || result.gemini ? (
+                    <>
+                      <span className="tag">aspectRatio: {result.gemini?.aspectRatio ?? params.aspectRatio ?? "1:1"}</span>
+                      <span className="tag">imageSize: {result.gemini?.imageSize ?? params.imageSize ?? "2K"}</span>
+                    </>
+                  ) : null}
+                  {grokMode || result.grok ? (
+                    <>
+                      <span className="tag">
+                        aspectRatio: {result.grok?.aspectRatio ?? params.aspectRatio ?? DEFAULT_GROK_ASPECT}
+                      </span>
+                      <span className="tag">
+                        resolution: {result.grok?.resolution ?? params.resolution ?? DEFAULT_GROK_RESOLUTION}
+                      </span>
+                      {typeof result.grok?.costUsd === "number" ? (
+                        <span className="tag">${result.grok.costUsd.toFixed(4)}</span>
+                      ) : null}
+                    </>
+                  ) : null}
+                  {result.provider?.label ? (
+                    <span className="tag">
+                      供应商: {result.provider.label}
+                      {result.provider.mode ? ` · ${result.provider.mode}` : ""}
+                    </span>
+                  ) : null}
                   <span className="tag">{params.imageModel}</span>
+                  {geminiMode ? (
+                    <span className="tag">Gemini 模式</span>
+                  ) : grokMode ? (
+                    <span className="tag">Grok 模式</span>
+                  ) : imagesMode ? (
+                    <span className="tag">Images 兼容模式</span>
+                  ) : null}
+                  {result.taskId ? <span className="tag mono">task {shortTaskId(result.taskId)}</span> : null}
                 </div>
                 <span className="hint mono">{result.runId.slice(0, 8)}</span>
               </div>
@@ -1033,11 +1751,45 @@ export default function GeneratePage() {
           {previewBody ? (
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">等价请求</h2>
-                <span className="badge mono">POST /v1/responses</span>
+                <h2 className="panel-title" style={{ whiteSpace: "nowrap" }}>
+                  等价请求
+                </h2>
+                <span
+                  className="badge mono"
+                  style={{ maxWidth: "68%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={`POST ${endpoint}`}
+                >
+                  POST {geminiMode ? endpointPath : endpoint}
+                </span>
               </div>
               <div className="panel-body">
-                <CodeTabs body={previewBody} kind="generate" />
+                {geminiMode ? (
+                  <CodeTabs body={previewBody} kind="gemini" endpoint={{ base, path: endpointPath }} model={params.imageModel} />
+                ) : grokMode ? (
+                  <CodeTabs body={previewBody} kind="grok" endpoint={{ base, path: endpointPath }} />
+                ) : imagesMode ? (
+                  <CodeTabs body={previewBody} kind="images" endpoint={{ base, path: endpointPath }} />
+                ) : (
+                  <CodeTabs body={previewBody} kind="generate" endpoint={{ base, path: "/responses" }} />
+                )}
+                {geminiMode ? (
+                  <div className="hint" style={{ marginTop: 8 }}>
+                    Google 官方返回内联 base64（<span className="mono">candidates[].content.parts[].inlineData.data</span>
+                    ）；兼容中转可能返回 URL，由服务端下载后落盘。URL 参考图在预览里以{" "}
+                    <span className="mono">file_data.file_uri</span> 占位，实际请求前服务端会先下载并转成{" "}
+                    <span className="mono">inline_data</span>。
+                  </div>
+                ) : grokMode ? (
+                  <div className="hint" style={{ marginTop: 8 }}>
+                    xAI Images API 同步返回 <span className="mono">data[].b64_json</span>，图片由服务端解码后落盘；接口返回的图片 URL
+                    是 30 天临时地址。
+                  </div>
+                ) : imagesMode ? (
+                  <div className="hint" style={{ marginTop: 8 }}>
+                    异步任务 + 轮询：请求带 <span className="mono">async: true</span>，拿到{" "}
+                    <span className="mono">task_id</span> 后由服务端轮询，结果图片由服务端下载后落盘。
+                  </div>
+                ) : null}
               </div>
             </section>
           ) : null}
@@ -1047,13 +1799,77 @@ export default function GeneratePage() {
               这一页对应文档里的哪些能力？
             </summary>
             <div className="panel-body" style={{ paddingTop: 0 }}>
-              <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
-                <li>Responses API + <span className="mono">tools:[{"{"}type:&quot;image_generation&quot;{"}"}]</span> 生成图像</li>
-                <li>图像模型放在 <span className="mono">tools[].model</span>，主模型用 <span className="mono">gpt-5</span> 及更新的主线模型</li>
-                <li>参考图走普通 <span className="mono">input_image</span>，<span className="mono">action: &quot;edit&quot;</span> 触发改图</li>
-                <li><span className="mono">partial_images</span> 流式返回过程图；每张过程图额外计入 100 个图像输出 token</li>
-                <li>审核拦截返回 <span className="mono">error.code = moderation_blocked</span>，不自动重试，改提示词再试</li>
-              </ul>
+              {grokMode ? (
+                <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
+                  <li>
+                    Grok（xAI）Images API：<span className="mono">POST {"{base}"}/images/generations</span>（编辑走{" "}
+                    <span className="mono">/images/edits</span>），同步返回
+                  </li>
+                  <li>
+                    结果在 <span className="mono">data[].b64_json</span>，由服务端解码后落盘；接口返回的图片 URL 为 30 天临时地址
+                  </li>
+                  <li>
+                    画幅：<span className="mono">aspect_ratio</span>（auto/1:1/16:9…）、
+                    <span className="mono">resolution</span>（1k / 1.5k / 2k）、
+                    <span className="mono">quality</span>（auto/low/medium，仅 grok-imagine-image-2.0 支持）
+                  </li>
+                  <li>
+                    编辑参考图最多 5 张，多图时提示词用 <span className="mono">{"<IMAGE_0>"}</span>、
+                    <span className="mono">{"<IMAGE_1>"}</span> 指代；不支持透明背景与 file_id
+                  </li>
+                </ul>
+              ) : geminiMode ? (
+                <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
+                  <li>
+                    Gemini generateContent：<span className="mono">{"{base}"}/v1beta/models/{"{model}"}:generateContent</span>，鉴权头{" "}
+                    <span className="mono">x-goog-api-key</span>
+                  </li>
+                  <li>
+                    画幅由 <span className="mono">generationConfig.imageConfig.aspectRatio</span> /{" "}
+                    <span className="mono">imageSize</span> 控制（1K–8K，8K 仅部分模型支持）
+                  </li>
+                  <li>
+                    Google 官方返回内联 base64：<span className="mono">candidates[].content.parts[].inlineData.data</span>
+                  </li>
+                  <li>兼容中转可能返回任务 / URL，由服务端轮询下载后落盘</li>
+                  <li>
+                    参考图：data URL → <span className="mono">inline_data</span>；公网 URL 由服务端先下载再内联（预览里用{" "}
+                    <span className="mono">file_data.file_uri</span> 占位）
+                  </li>
+                  <li>
+                    <span className="mono">transparent</span> 生成原生透明 PNG（Nano Banana 3 支持）
+                  </li>
+                </ul>
+              ) : imagesMode ? (
+                <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
+                  <li>
+                    Images API：<span className="mono">/images/generations</span> 与{" "}
+                    <span className="mono">/images/edits</span>（有参考图自动走 edits）
+                  </li>
+                  <li>
+                    <span className="mono">async: true</span> 提交后返回 <span className="mono">task_id</span>，服务端轮询{" "}
+                    <span className="mono">GET /tasks/{"{task_id}"}</span>
+                  </li>
+                  <li>
+                    结果从 <span className="mono">data[].url</span> 取图片 URL，再由服务端下载落盘
+                  </li>
+                  <li>
+                    质量档位：<span className="mono">auto / low / medium / high / xhigh / max</span>
+                  </li>
+                  <li>
+                    2.6 模型支持 GIF（<span className="mono">output_format=gif</span> + 帧数/帧时长）
+                  </li>
+                  <li>不支持：透明背景、mask、variations、SVG</li>
+                </ul>
+              ) : (
+                <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
+                  <li>Responses API + <span className="mono">tools:[{"{"}type:&quot;image_generation&quot;{"}"}]</span> 生成图像</li>
+                  <li>图像模型放在 <span className="mono">tools[].model</span>，主模型用 <span className="mono">gpt-5</span> 及更新的主线模型</li>
+                  <li>参考图走普通 <span className="mono">input_image</span>，<span className="mono">action: &quot;edit&quot;</span> 触发改图</li>
+                  <li><span className="mono">partial_images</span> 流式返回过程图；每张过程图额外计入 100 个图像输出 token</li>
+                  <li>审核拦截返回 <span className="mono">error.code = moderation_blocked</span>，不自动重试，改提示词再试</li>
+                </ul>
+              )}
             </div>
           </details>
         </div>

@@ -6,10 +6,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { absPath } from "./env";
 import { completeRun, createRun, getAsset } from "./db";
-import { errorPayload, openaiJson } from "./openai";
-import { buildGenerateRequest, type GenerateParams, type GeneratePayload } from "./requests";
+import { errorPayload, providerJson } from "./openai";
+import { runGeminiTask } from "./gemini-api";
+import { buildGeminiRequest, buildGenerateRequest, type GenerateParams, type GeneratePayload } from "./requests";
 import { findImageCall, outputText } from "./response";
 import { saveBase64Image } from "./storage";
+import { selectTransparentProvider, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
 import {
   STICKER_EXPRESSIONS,
@@ -41,6 +43,8 @@ export interface StickerPackOptions {
   literalCaption?: boolean;
   /** 批量自定义的风格描述；给了就覆盖 styleId 对应的预设 */
   customStylePrompt?: string | null;
+  /** 指定使用的供应商（右上角全局选择的那个）；不传则自动选在线透明供应商 */
+  providerId?: string | null;
 }
 
 export interface StickerItem {
@@ -152,6 +156,46 @@ function baseParams(opts: StickerPackOptions): GenerateParams {
   };
 }
 
+const GEMINI_RATIO_TABLE: Array<[string, number]> = [
+  ["1:1", 1],
+  ["3:2", 3 / 2],
+  ["2:3", 2 / 3],
+  ["3:4", 3 / 4],
+  ["4:3", 4 / 3],
+  ["4:5", 4 / 5],
+  ["5:4", 5 / 4],
+  ["9:16", 9 / 16],
+  ["16:9", 16 / 9],
+  ["21:9", 21 / 9],
+  ["1:4", 1 / 4],
+  ["4:1", 4],
+  ["1:8", 1 / 8],
+  ["8:1", 8],
+];
+
+/** 把 "1024x1024" 这类尺寸映射到最接近的 Gemini 宽高比 */
+function geminiAspectForSize(size: string): string {
+  const m = /^(\d{2,4})x(\d{2,4})$/.exec(size.trim());
+  if (!m) return "1:1";
+  const ratio = Number(m[1]) / Number(m[2]);
+  let best = GEMINI_RATIO_TABLE[0];
+  let bestDiff = Infinity;
+  for (const item of GEMINI_RATIO_TABLE) {
+    const diff = Math.abs(item[1] - ratio);
+    if (diff < bestDiff) {
+      best = item;
+      bestDiff = diff;
+    }
+  }
+  return best[0];
+}
+
+function geminiImageSizeFor(size: string): string {
+  const m = /^(\d{2,4})x(\d{2,4})$/.exec(size.trim());
+  const longest = m ? Math.max(Number(m[1]), Number(m[2])) : 1024;
+  return longest > 1024 ? "2K" : "1K";
+}
+
 interface OneResult {
   ok: boolean;
   runId: string;
@@ -164,31 +208,58 @@ interface OneResult {
 async function generateOne(
   payload: GeneratePayload,
   meta: { packId: string; expressionId: string; expressionLabel: string; role: "baseline" | "sticker" },
+  provider: ImageProvider,
 ): Promise<OneResult> {
   const runId = crypto.randomUUID();
-  const requestBody = buildGenerateRequest(payload);
+  const gemini = provider.mode === "gemini";
+  const requestBody = gemini ? buildGeminiRequest(payload) : buildGenerateRequest(payload);
   // 参考图不进库（同一张基准图会被复用 N 次），只在请求里用
-  const storedRequest = {
-    model: payload.model,
-    input: typeof requestBody.input === "string" ? requestBody.input : "[含参考图]",
-    tools: (requestBody.tools as Array<Record<string, unknown>> | undefined)?.map((tool) => ({
-      ...tool,
-      input_image_mask: undefined,
-    })),
-    sticker: { packId: meta.packId, expressionId: meta.expressionId, expressionLabel: meta.expressionLabel, role: meta.role },
-  };
+  const storedRequest = gemini
+    ? {
+        model: payload.params.imageModel,
+        prompt: payload.prompt,
+        generationConfig: (requestBody.generationConfig ?? null) as unknown,
+        hasReferenceImages: payload.images.length > 0,
+        _provider: provider.id,
+        _model: payload.params.imageModel,
+        sticker: { packId: meta.packId, expressionId: meta.expressionId, expressionLabel: meta.expressionLabel, role: meta.role },
+      }
+    : {
+        model: payload.model,
+        input: typeof requestBody.input === "string" ? requestBody.input : "[含参考图]",
+        tools: (requestBody.tools as Array<Record<string, unknown>> | undefined)?.map((tool) => ({
+          ...tool,
+          input_image_mask: undefined,
+        })),
+        _provider: provider.id,
+        sticker: { packId: meta.packId, expressionId: meta.expressionId, expressionLabel: meta.expressionLabel, role: meta.role },
+      };
 
   createRun({
     id: runId,
     kind: "generate",
-    model: payload.model,
+    model: gemini ? payload.params.imageModel : payload.model,
     imageModel: payload.params.imageModel,
     prompt: payload.prompt,
     request: storedRequest,
   });
 
   try {
-    const { data, requestId } = await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 300_000 });
+    if (gemini) {
+      const outcome = await runGeminiTask({ runId, payload, provider });
+      const first = outcome.assets[0];
+      if (!first) {
+        const message = "Gemini 没有返回图像";
+        completeRun(runId, { status: "error", error: { message, code: "no_image_returned", type: "tool_result" } });
+        return { ok: false, runId, error: { message, code: "no_image_returned", type: null, requestId: null } };
+      }
+      completeRun(runId, { status: "ok", response: outcome.response, usage: outcome.usage, requestId: null });
+      return { ok: true, runId, asset: first, usage: outcome.usage, revisedPrompt: null };
+    }
+
+    const { data, requestId } = await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, {
+      timeoutMs: 300_000,
+    });
     const call = findImageCall(data);
     const toolUsage = (data.tool_usage ?? null) as { image_gen?: UsageLike } | null;
     const mainUsage = (data.usage ?? null) as UsageLike | null;
@@ -241,6 +312,8 @@ export async function generateStickerPack(
   usageTokens: number;
   estimatedCostUsd: number;
 }> {
+  // 表情包需要透明背景：responses 或 Gemini（Nano Banana 3 原生透明）；动态 GIF 只支持 responses
+  const provider = await selectTransparentProvider({ id: opts.providerId ?? null, noGemini: opts.mode === "animated" });
   const packId = `pk_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   const style: StickerStylePreset = opts.customStylePrompt
     ? { id: "custom", label: opts.customStylePrompt.slice(0, 30), prompt: opts.customStylePrompt }
@@ -248,6 +321,11 @@ export async function generateStickerPack(
   const expressions = opts.expressions.map(expressionById);
   const total = expressions.length;
   const params = baseParams(opts);
+  if (provider.mode === "gemini") {
+    params.aspectRatio = geminiAspectForSize(params.size);
+    params.imageSize = geminiImageSizeFor(params.size);
+    params.background = "transparent";
+  }
 
   onEvent({ type: "start", packId, total, mode: opts.mode, styleId: style.id, styleLabel: style.label });
 
@@ -271,12 +349,16 @@ export async function generateStickerPack(
       images: reference ? [{ kind: "data", dataUrl: reference }] : [],
       params: { ...baseParams({ ...opts, mode: "static" }), size: "1024x1024", action: reference ? "edit" : "generate" },
     };
-    const r = await generateOne(baselinePayload, {
-      packId,
-      expressionId: "baseline",
-      expressionLabel: "角色基准图",
-      role: "baseline",
-    });
+    const r = await generateOne(
+      baselinePayload,
+      {
+        packId,
+        expressionId: "baseline",
+        expressionLabel: "角色基准图",
+        role: "baseline",
+      },
+      provider,
+    );
     if (r.ok && r.asset) {
       baselineAssetId = r.asset.id;
       baselineUrl = r.asset.url;
@@ -312,12 +394,16 @@ export async function generateStickerPack(
       params: { ...params, action: withReference ? "edit" : "generate" },
     };
 
-    const r = await generateOne(payload, {
-      packId,
-      expressionId: expr.id,
-      expressionLabel: expr.label,
-      role: "sticker",
-    });
+    const r = await generateOne(
+      payload,
+      {
+        packId,
+        expressionId: expr.id,
+        expressionLabel: expr.label,
+        role: "sticker",
+      },
+      provider,
+    );
 
     if (r.ok && r.asset) {
       addUsage(r.usage);

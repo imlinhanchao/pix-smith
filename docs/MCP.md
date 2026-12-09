@@ -32,22 +32,27 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 
 ## 2. 工具一览
 
+> 服务端可配置多个生图供应商（存在 SQLite，`/providers` 页面管理，见 README「多供应商管理」），协议包括 OpenAI Responses、OpenAI Images 兼容、Gemini（Nano Banana）、Grok（xAI）。`generate_image` 传 `provider` 指定供应商，不传则自动选配置顺序里第一个在线的；Images 兼容供应商走 `/images/generations`、`/images/edits` 异步任务（提交 → 轮询 → 下载 URL），其 `model` 字段被忽略、`reference_images` 不支持 `file_id`，返回元数据含 `taskId` 与临时 `remoteUrl`（图片仍落盘为本地资产）。`generate_sticker_pack` 会自动选一个在线的 Responses 供应商（Images 兼容供应商不支持透明背景），没有则报错。视觉分析不受影响。
+
 ### `generate_image` —— 生成 / 编辑图像
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `prompt` | string | 必填 | 画面描述；带参考图时描述要改什么 |
-| `model` | string | `gpt-6.2-astra` | Responses API 主模型 |
-| `image_model` | string | `gpt-image-2.6-sunburst` | `tools[].model`，真正画图的模型 |
+| `provider` | string | 自动选择 | 生图供应商 id（见 `list_models.providers`）；不传则选第一个在线供应商 |
+| `aspect_ratio` | string | `1:1` | Gemini 供应商：宽高比（1:1、3:2、16:9、9:16…） |
+| `image_size` | enum | `2K` | Gemini 供应商：`1K/2K/4K/8K`（8K 仅部分模型）；Grok 供应商：`1K/1.5K/2K`（4K/8K 按 2K） |
+| `model` | string | `gpt-6.2-astra` | Responses 供应商的主模型（Images 兼容供应商忽略） |
+| `image_model` | string | `gpt-image-2.6-sunburst` | 真正画图的模型（Responses 下是 `tools[].model`，兼容模式下是 `model`） |
 | `size` | string | `1024x1024` | 预设或自定义 `宽x高`（需被 16 整除） |
 | `quality` | enum | `high` | `auto/low/medium/high/xhigh/max` |
 | `background` | enum | `auto` | `auto/opaque/transparent` |
 | `output_format` | enum | `png` | `png/webp/jpeg` |
 | `moderation` | enum | `auto` | `auto/low` |
 | `action` | enum | 有参考图时 `edit`，否则 `auto` | `auto/generate/edit` |
-| `reference_images` | array | — | 最多 16 张，每张 `{url}` / `{data_url}` / `{file_id}` |
+| `reference_images` | array | — | 最多 16 张，每张 `{url}` / `{data_url}` / `{file_id}`（Images 兼容模式不支持 `file_id`） |
 
-返回 `content`：第一块是文本元数据（`runId`、`assetId`、`revisedPrompt`、`size`、`quality`、`usage`、`requestId`），第二块是 `{type:"image"}` 图片本身（客户端可直接保存/展示）。
+返回 `content`：第一块是文本元数据（`runId`、`provider:{id,label,mode}`、`assetId`、`revisedPrompt`、`size`、`quality`、`usage`、`requestId`；Images 兼容供应商额外含 `taskId`、`remoteUrl`，`usage` 为 null），第二块是 `{type:"image"}` 图片本身（客户端可直接保存/展示）。
 
 ### `analyze_image` —— 视觉分析
 
@@ -76,15 +81,15 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 
 一致性策略：先出一张角色基准图（动画模式必出；静态模式第 1 张兼任），后续每张都把它作为 `input_image` 参考，只改表情/动作。
 返回：一块 JSON 元数据（packId、items、assetId、usage）+ **每张贴纸各一块 image content**。
-`skill: "meme-sticker"` 时返回 12 张 + 两张原始贴纸表的 assetId（可用 `get_asset` 取回）。
+`skill: "meme-sticker"` 时返回 12 张 + 两张原始贴纸表的 assetId（可用 `get_asset` 取回）。`IMAGE_API_MODE=images` 时该工具直接返回错误（兼容协议不支持透明背景与遮罩）。
 
 ### `estimate_vision_tokens` —— 离线预估视觉 token
 
 参数 `model`、`width`、`height`、`detail`。返回文档规则的逐步结果（像素限制、块预算缩放、分片、系数、30,000 硬拒）。**不调用 API、不花钱**，适合 agent 在真正分析前先算成本。
 
-### `list_models` —— 列出可用模型
+### `list_models` —— 列出供应商与模型
 
-返回 `{ source, mainline[], image[], fetchedAt }`。
+返回 `{ providers[], order[], defaultProviderId, onlineResponsesProviderId, mainline[], image[], fetchedAt }`。每个 provider：`{ id, label, mode, base, online, latencyMs, detail, models, mainlineModels, generationsPath, editsPath, asyncTasks, supports }`；`defaultProviderId` 即自动选择结果，`generate_image` 的 `provider` 参数取这里的 `id`。供应商的 API Key 存在服务端 SQLite（`data/app.db`），**不会出现在任何 MCP 返回里**；增删改请用 Web 的 `/providers` 页面。
 
 ### `get_asset` —— 取回历史图片
 

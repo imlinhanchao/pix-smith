@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 import { fail, unauthorized } from "@/lib/api";
+import { errorPayload } from "@/lib/openai";
+import { selectProvider } from "@/lib/providers";
 import { currentUser } from "@/lib/auth";
 import { authenticateRequest } from "@/lib/tokens";
 import { STICKER_STYLES } from "@/lib/sticker-presets";
@@ -30,6 +32,15 @@ export async function POST(req: NextRequest) {
     body = (await req.json()) as Record<string, unknown>;
   } catch {
     return fail(400, "请求体不是合法 JSON");
+  }
+
+  const providerId = asString(body.provider);
+  // MemeSticker 技能依赖 Responses（贴纸表 + 切图），指定了供应商就用它
+  try {
+    await selectProvider({ id: providerId ?? null, requireMode: "responses" });
+  } catch (err) {
+    const p = errorPayload(err);
+    return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
   }
 
   const character = asString(body.character);
@@ -75,6 +86,7 @@ export async function POST(req: NextRequest) {
     size: asString(body.size) ?? "1536x1024",
     referenceDataUrl: referenceRaw ?? null,
     language,
+    providerId: providerId ?? null,
   };
 
   const stream = new ReadableStream<Uint8Array>({

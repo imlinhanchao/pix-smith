@@ -4,17 +4,29 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { completeRun, createRun, getAsset, listRuns, type RunKind } from "./db";
-import { errorPayload, openaiJson } from "./openai";
-import { buildAnalyzeRequest, buildGenerateRequest, type AnalyzePayload, type GeneratePayload, type ImageRef } from "./requests";
+import { completeRun, createRun, getAsset, listRuns, updateRunRequest, type RunKind } from "./db";
+import { errorPayload, openaiJson, providerJson } from "./openai";
+import {
+  buildAnalyzeRequest,
+  buildGenerateRequest,
+  buildGeminiRequest,
+  buildGrokRequest,
+  buildImagesRequest,
+  type AnalyzePayload,
+  type GeneratePayload,
+  type ImageRef,
+} from "./requests";
 import { findImageCall, outputText } from "./response";
-import { getModelCatalog } from "./models";
 import { estimateVision, findRule, type Detail } from "./vision-tokens";
 import { generateStickerPack } from "./stickers";
 import { generateMemeStickerPack } from "./skills/meme-sticker";
 import { STICKER_EXPRESSIONS, STICKER_STYLES } from "./sticker-presets";
 import { saveBase64Image, sanitizeForStorage } from "./storage";
 import { absPath } from "./env";
+import { runGeminiTask } from "./gemini-api";
+import { runGrokTask } from "./grok-api";
+import { runImagesTask } from "./images-api";
+import { describeProviders, providerDescriptor, selectProvider, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
 
 export const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
@@ -98,16 +110,40 @@ export const MCP_TOOLS: McpTool[] = [
     name: "generate_image",
     title: "生成 / 编辑图像",
     description:
-      "用 Responses API 的 image_generation 工具生成图片。传 reference_images 时自动走编辑模式（action=edit）。返回图片本身（image content）以及 runId、模型改写后的提示词、usage token 与估算费用。",
+      "生成/编辑图片并返回图片本身（image content）。服务端可配置多个生图供应商（Responses API、Images 兼容中转、Gemini/Nano Banana 或 Grok/xAI）；传 provider 指定供应商，不传则自动选一个在线的。传 reference_images 时走编辑模式。返回 runId、实际供应商、模型改写后的提示词（Responses）、usage、aspectRatio/imageSize（Gemini）等元数据。",
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", minLength: 1, description: "画面描述；有参考图时描述要改什么" },
-        model: { type: "string", default: "gpt-6.2-astra", description: "Responses API 的主模型（理解与改写）" },
-        image_model: { type: "string", default: "gpt-image-2.6-sunburst", description: "tools[].model：真正画图的 GPT Image 模型" },
+        provider: {
+          type: "string",
+          description:
+            "生图供应商 id（见 list_models 的 providers）。不传则自动选择配置顺序里第一个在线的供应商；显式指定的离线供应商会直接尝试并返回真实错误",
+        },
+        model: {
+          type: "string",
+          default: "gpt-6.2-astra",
+          description: "Responses 供应商的主模型（理解与改写）；Images 兼容供应商忽略此字段",
+        },
+        image_model: {
+          type: "string",
+          default: "gpt-image-2.6-sunburst",
+          description:
+            "真正画图的 GPT Image 模型（Responses 下是 tools[].model，Images 兼容供应商下是 model）。未传时：若 model 是 gpt-image-* 会直接采用它，否则用默认 gpt-image-2.6-sunburst",
+        },
         size: { type: "string", default: "1024x1024", description: '1024x1024 / 1024x1536 / 1536x1024 / auto，或自定义 "宽x高"（需被 16 整除）' },
         quality: { type: "string", enum: ["auto", "low", "medium", "high", "xhigh", "max"], default: "high" },
         background: { type: "string", enum: ["auto", "opaque", "transparent"], default: "auto" },
+        aspect_ratio: {
+          type: "string",
+          description: "Gemini 供应商专用：宽高比，如 1:1、3:2、2:3、16:9、9:16；默认 1:1",
+        },
+        image_size: {
+          type: "string",
+          enum: ["1K", "1.5K", "2K", "4K", "8K"],
+          description:
+            "Gemini 供应商：1K/2K/4K/8K（默认 2K）；Grok 供应商：1K/1.5K/2K（默认 1K，4K/8K 按 2K 处理）",
+        },
         output_format: { type: "string", enum: ["png", "webp", "jpeg"], default: "png" },
         moderation: { type: "string", enum: ["auto", "low"], default: "auto" },
         action: { type: "string", enum: ["auto", "generate", "edit"], default: "auto" },
@@ -157,7 +193,8 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "list_models",
     title: "列出可用模型",
-    description: "返回当前 key 可用的主线模型与图像生成模型（来自 /v1/models，带离线兜底）。",
+    description:
+      "列出所有生图供应商及其在线状态（providers：id/label/mode/online/models/mainlineModels/supports）、自动选择结果 defaultProviderId，以及可用的图像模型与主模型合并列表。调用 generate_image 时把 provider 设为这里的 id 即可固定供应商。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -177,7 +214,7 @@ export const MCP_TOOLS: McpTool[] = [
     name: "generate_sticker_pack",
     title: "生成表情包",
     description:
-      "一次生成一整包风格一致的透明背景表情包（贴纸）：给一个角色描述 + 风格 + 表情清单，先出角色基准图，再以它为参考逐张生成。支持静态 PNG 贴纸或动态 GIF 贴纸。返回每张图片本身与 assetId。",
+      "一次生成一整包风格一致的透明背景表情包（贴纸）：给一个角色描述 + 风格 + 表情清单，先出角色基准图，再以它为参考逐张生成。支持静态 PNG 贴纸或动态 GIF 贴纸。会自动使用一个在线的 Responses 供应商（Images 兼容供应商不支持透明背景），没有可用供应商时返回错误。返回每张图片本身与 assetId。",
     inputSchema: {
       type: "object",
       properties: {
@@ -267,43 +304,251 @@ function mimeFromFormat(format: string): string {
   return "image/png";
 }
 
+/** MCP 的 image_size → Grok resolution（1K/1.5K/2K；4K/8K 按 2K 处理） */
+function mapGrokResolution(size: string | undefined): string {
+  const v = (size ?? "").toLowerCase();
+  if (v === "1.5k") return "1.5k";
+  if (v === "2k" || v === "4k" || v === "8k") return "2k";
+  return "1k";
+}
+
+function mapGrokQuality(quality: string | undefined): "auto" | "low" | "medium" {
+  if (quality === "low") return "low";
+  if (quality === "medium" || quality === "high" || quality === "xhigh" || quality === "max") return "medium";
+  return "auto";
+}
+
 async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
   const prompt = asString(args.prompt);
   if (!prompt) return { content: [text("缺少 prompt")], isError: true };
 
+  let provider: ImageProvider;
+  try {
+    provider = await selectProvider({ id: asString(args.provider) ?? null });
+  } catch (err) {
+    const p = errorPayload(err);
+    return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
+  }
+  const imagesMode = provider.mode === "images";
+
+  const geminiMode = provider.mode === "gemini";
+  const grokMode = provider.mode === "grok";
   const images = toImageRefs(args.reference_images);
   if (images.length > 16) return { content: [text("参考图最多 16 张")], isError: true };
+  if ((geminiMode || grokMode) && images.some((img) => img.kind === "file")) {
+    return { content: [text(`${geminiMode ? "Gemini" : "Grok"} 供应商不支持 file_id 参考图，请改用 url 或 data_url`)], isError: true };
+  }
+  if (grokMode && images.length > 5) {
+    return { content: [text("Grok 图像编辑最多支持 5 张参考图")], isError: true };
+  }
 
   const outputFormat = (asString(args.output_format) ?? "png") as "png" | "webp" | "jpeg";
+  const requestedModel = asString(args.model);
+  const explicitImageModel = asString(args.image_model);
+  // Images/Gemini 下 model 字段被忽略：若 agent 传的 model 本身就是图像模型 id，直接当作 image_model 用
+  const modelLooksLikeImage = Boolean(requestedModel && /^(gpt-image|chatgpt-image)/i.test(requestedModel));
+  const modelLooksLikeGeminiImage = Boolean(requestedModel && /(banana|image|imagen)/i.test(requestedModel));
+  const modelLooksLikeGrokImage = Boolean(requestedModel && /imagine/i.test(requestedModel));
+  const defaultGeminiModel = provider.configuredModels[0] ?? "gemini-nano-banana-3";
+  const defaultGrokModel = provider.configuredModels[0] ?? "grok-imagine-image-2.0";
+  const imageModel =
+    explicitImageModel ??
+    (imagesMode && modelLooksLikeImage
+      ? requestedModel!
+      : geminiMode
+        ? modelLooksLikeGeminiImage
+          ? requestedModel!
+          : defaultGeminiModel
+        : grokMode
+          ? modelLooksLikeGrokImage
+            ? requestedModel!
+            : defaultGrokModel
+          : "gpt-image-2.6-sunburst");
+  const qualityArg = asString(args.quality);
+  const qualityValue = grokMode
+    ? mapGrokQuality(qualityArg)
+    : ((qualityArg as "auto" | "low" | "medium" | "high" | "xhigh" | "max" | undefined) ?? "high");
   const payload: GeneratePayload = {
-    model: asString(args.model) ?? "gpt-6.2-astra",
+    model: requestedModel ?? "gpt-6.2-astra",
     prompt,
     images,
     params: {
-      imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
+      imageModel,
       action: (asString(args.action) as "auto" | "generate" | "edit") ?? (images.length ? "edit" : "auto"),
       size: asString(args.size) ?? "1024x1024",
-      quality: asString(args.quality) ?? "high",
+      quality: qualityValue,
       background: (asString(args.background) as "auto" | "opaque" | "transparent") ?? "auto",
       outputFormat,
       outputCompression: 100,
       moderation: (asString(args.moderation) as "auto" | "low") ?? "auto",
       partialImages: 0,
+      aspectRatio: asString(args.aspect_ratio),
+      imageSize: asString(args.image_size),
+      resolution: grokMode ? mapGrokResolution(asString(args.image_size)) : undefined,
     },
   };
 
-  const requestBody = buildGenerateRequest(payload);
+  let requestBody: Record<string, unknown>;
+  try {
+    requestBody = imagesMode
+      ? buildImagesRequest(payload)
+      : geminiMode
+        ? buildGeminiRequest(payload)
+        : grokMode
+          ? buildGrokRequest(payload)
+          : buildGenerateRequest(payload);
+  } catch (err) {
+    return { content: [text(err instanceof Error ? err.message : "请求参数不合法")], isError: true };
+  }
   const runId = crypto.randomUUID();
+  createRun({
+    id: runId,
+    kind: "generate",
+    model: imagesMode ? payload.params.imageModel : payload.model,
+    imageModel: payload.params.imageModel,
+    prompt,
+    request: {},
+  });
+  // 内联图片要落成 assets 行（有 run_id 外键），必须等 run 建好后再 sanitize
   let storedRequest: unknown = requestBody;
   try {
     storedRequest = sanitizeForStorage(runId, requestBody, "input");
   } catch {
     storedRequest = { model: payload.model, prompt, note: "输入图片保存失败" };
   }
-  createRun({ id: runId, kind: "generate", model: payload.model, imageModel: payload.params.imageModel, prompt, request: storedRequest });
+  if (storedRequest && typeof storedRequest === "object" && !Array.isArray(storedRequest)) {
+    storedRequest = {
+      ...(storedRequest as Record<string, unknown>),
+      _provider: provider.id,
+      ...(geminiMode || grokMode ? { _model: payload.params.imageModel } : {}),
+    };
+  }
+  updateRunRequest(runId, storedRequest);
+
+  if (geminiMode) {
+    try {
+      const outcome = await runGeminiTask({ runId, payload, provider });
+      completeRun(runId, { status: "ok", response: outcome.response, usage: outcome.usage, requestId: null });
+      const first = outcome.assets[0] ?? null;
+      const meta = {
+        runId,
+        provider: providerDescriptor(provider),
+        taskId: outcome.taskId,
+        assetId: first?.id ?? null,
+        mimeType: first?.mime ?? null,
+        remoteUrl: outcome.urls[0] ?? null,
+        gemini: { aspectRatio: outcome.aspectRatio, imageSize: outcome.imageSize },
+        usage: outcome.usage,
+        status: "completed",
+        note: "Gemini 图片已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。",
+      };
+      const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
+      if (first) {
+        const asset = getAsset(first.id);
+        if (asset) {
+          try {
+            content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
+          } catch {
+            /* 单张读取失败不影响结果 */
+          }
+        }
+      }
+      return { content };
+    } catch (err) {
+      const p = errorPayload(err);
+      completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type }, requestId: p.requestId });
+      return {
+        content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type, requestId: p.requestId, runId }, null, 2))],
+        isError: true,
+      };
+    }
+  }
+
+  if (grokMode) {
+    try {
+      const outcome = await runGrokTask({ runId, payload, provider });
+      completeRun(runId, { status: "ok", response: outcome.response, usage: null, requestId: null });
+      const first = outcome.assets[0] ?? null;
+      const meta = {
+        runId,
+        provider: providerDescriptor(provider),
+        assetId: first?.id ?? null,
+        mimeType: first?.mime ?? null,
+        remoteUrl: outcome.urls[0] ?? null,
+        grok: {
+          aspectRatio: outcome.aspectRatio,
+          resolution: outcome.resolution,
+          quality: outcome.quality,
+          costUsd: outcome.costUsd,
+        },
+        status: "completed",
+        note: "Grok 图片已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。",
+      };
+      const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
+      if (first) {
+        const asset = getAsset(first.id);
+        if (asset) {
+          try {
+            content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
+          } catch {
+            /* 单张读取失败不影响结果 */
+          }
+        }
+      }
+      return { content };
+    } catch (err) {
+      const p = errorPayload(err);
+      completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type }, requestId: p.requestId });
+      return {
+        content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type, requestId: p.requestId, runId }, null, 2))],
+        isError: true,
+      };
+    }
+  }
+
+  if (imagesMode) {
+    try {
+      const outcome = await runImagesTask({ runId, payload, provider });
+      completeRun(runId, { status: "ok", response: outcome.response, usage: null, requestId: null });
+      const first = outcome.assets[0] ?? null;
+      const meta = {
+        runId,
+        provider: providerDescriptor(provider),
+        taskId: outcome.taskId,
+        assetId: first?.id ?? null,
+        mimeType: first?.mime ?? null,
+        remoteUrl: outcome.urls[0] ?? null,
+        size: outcome.size,
+        quality: outcome.quality,
+        status: "completed",
+        note: "图片已随本结果以 image content 返回；也可用 get_asset(asset_id) 或 GET /api/assets/<assetId>（带同样的 Bearer 令牌）取回。remoteUrl 是临时地址，可能过期。",
+      };
+      const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
+      if (first) {
+        const asset = getAsset(first.id);
+        if (asset) {
+          try {
+            content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
+          } catch {
+            /* 单张读取失败不影响结果 */
+          }
+        }
+      }
+      return { content };
+    } catch (err) {
+      const p = errorPayload(err);
+      completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type }, requestId: p.requestId });
+      return {
+        content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type, requestId: p.requestId, runId }, null, 2))],
+        isError: true,
+      };
+    }
+  }
 
   try {
-    const { data, requestId } = await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 300_000 });
+    const { data, requestId } = await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, {
+      timeoutMs: 300_000,
+    });
     const call = findImageCall(data);
     const toolUsage = (data.tool_usage ?? null) as { image_gen?: UsageLike } | null;
     const mainUsage = (data.usage ?? null) as UsageLike | null;
@@ -318,6 +563,9 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
 
     const asset = saveBase64Image(runId, "output", call.result, mimeFromFormat(outputFormat));
     const storedResponse = JSON.parse(JSON.stringify(data)) as Record<string, unknown>;
+    storedResponse.provider = provider.id;
+    storedResponse.provider_label = provider.label;
+    storedResponse.provider_mode = provider.mode;
     for (const item of (storedResponse.output ?? []) as Array<Record<string, unknown>>) {
       if (item.type === "image_generation_call") item.result = `asset://${asset.id}`;
     }
@@ -325,6 +573,7 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
 
     const meta = {
       runId,
+      provider: providerDescriptor(provider),
       assetId: asset.id,
       mimeType: asset.mime,
       revisedPrompt: call.revised_prompt ?? null,
@@ -378,13 +627,15 @@ async function runAnalyze(args: Record<string, unknown>): Promise<ToolResult> {
 
   const requestBody = buildAnalyzeRequest(payload);
   const runId = crypto.randomUUID();
+  createRun({ id: runId, kind: "analyze", model: payload.model, imageModel: null, prompt: payload.prompt, request: {} });
+  // 内联图片要落成 assets 行（有 run_id 外键），必须等 run 建好后再 sanitize
   let storedRequest: unknown = requestBody;
   try {
     storedRequest = sanitizeForStorage(runId, requestBody, "input");
   } catch {
     storedRequest = { model: payload.model, note: "输入图片保存失败" };
   }
-  createRun({ id: runId, kind: "analyze", model: payload.model, imageModel: null, prompt: payload.prompt, request: storedRequest });
+  updateRunRequest(runId, storedRequest);
 
   try {
     const { data, requestId } = await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 240_000 });
@@ -455,12 +706,22 @@ function runEstimate(args: Record<string, unknown>): ToolResult {
 }
 
 async function runListModels(): Promise<ToolResult> {
-  const catalog = await getModelCatalog();
+  const snapshot = await describeProviders();
+  const mainline = [...new Set(snapshot.providers.flatMap((p) => p.mainlineModels))];
+  const image = [...new Set(snapshot.providers.flatMap((p) => p.models))];
   return {
     content: [
       text(
         JSON.stringify(
-          { source: catalog.source, mainline: catalog.mainline, image: catalog.image, fetchedAt: catalog.fetchedAt },
+          {
+            providers: snapshot.providers,
+            order: snapshot.order,
+            defaultProviderId: snapshot.defaultProviderId,
+            onlineResponsesProviderId: snapshot.onlineResponsesProviderId,
+            mainline,
+            image,
+            fetchedAt: new Date().toISOString(),
+          },
           null,
           2,
         ),
@@ -522,18 +783,24 @@ async function runMemeStickerSkill(character: string, styleId: string, args: Rec
   const qualityRaw = asString(args.quality);
   const quality = qualityRaw === "low" || qualityRaw === "medium" ? qualityRaw : "high";
   const refs = toImageRefs(args.reference_image ? [args.reference_image] : []);
-  const result = await generateMemeStickerPack({
-    character,
-    stylePrompt: style.prompt,
-    theme: asString(args.theme) ?? "",
-    keyColorId: asString(args.key_color) ?? "magenta",
-    quality,
-    model: asString(args.model) ?? "gpt-6.2-astra",
-    imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
-    size: "1536x1024",
-    referenceDataUrl: refs[0]?.kind === "data" ? refs[0].dataUrl : null,
-    language: asString(args.language) === "en" ? "en" : "zh",
-  });
+  let result: Awaited<ReturnType<typeof generateMemeStickerPack>>;
+  try {
+    result = await generateMemeStickerPack({
+      character,
+      stylePrompt: style.prompt,
+      theme: asString(args.theme) ?? "",
+      keyColorId: asString(args.key_color) ?? "magenta",
+      quality,
+      model: asString(args.model) ?? "gpt-6.2-astra",
+      imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
+      size: "1536x1024",
+      referenceDataUrl: refs[0]?.kind === "data" ? refs[0].dataUrl : null,
+      language: asString(args.language) === "en" ? "en" : "zh",
+    });
+  } catch (err) {
+    const p = errorPayload(err);
+    return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
+  }
 
   const content: ToolContent[] = [
     text(
@@ -600,19 +867,25 @@ async function runStickerPack(args: Record<string, unknown>): Promise<ToolResult
   const refs = toImageRefs(ref ? [ref] : []);
   const referenceDataUrl = refs[0]?.kind === "data" ? refs[0].dataUrl : null;
 
-  const result = await generateStickerPack({
-    character,
-    styleId,
-    expressions,
-    mode,
-    frameCount,
-    frameDurationMs: 200,
-    quality,
-    model: asString(args.model) ?? "gpt-6.2-astra",
-    imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
-    size: mode === "animated" ? "512x512" : asString(args.size) ?? "1024x1024",
-    referenceDataUrl,
-  });
+  let result: Awaited<ReturnType<typeof generateStickerPack>>;
+  try {
+    result = await generateStickerPack({
+      character,
+      styleId,
+      expressions,
+      mode,
+      frameCount,
+      frameDurationMs: 200,
+      quality,
+      model: asString(args.model) ?? "gpt-6.2-astra",
+      imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
+      size: mode === "animated" ? "512x512" : asString(args.size) ?? "1024x1024",
+      referenceDataUrl,
+    });
+  } catch (err) {
+    const p = errorPayload(err);
+    return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
+  }
 
   const content: ToolContent[] = [
     text(
