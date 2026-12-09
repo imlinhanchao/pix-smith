@@ -31,6 +31,12 @@ import { runImagesTask } from "./images-api";
 import { describeProviders, providerDescriptor, selectProvider, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
 
+/** 单次 MCP 调用的上下文（来自令牌授权） */
+export interface McpCallContext {
+  /** 令牌允许的供应商 id；null/undefined = 全部供应商 */
+  providerIds?: string[] | null;
+}
+
 export const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 export const MCP_SERVER_INFO = {
@@ -120,7 +126,7 @@ export const MCP_TOOLS: McpTool[] = [
         provider: {
           type: "string",
           description:
-            "生图供应商 id（见 list_models 的 providers；按顺序/在线状态自动选择）。不传则自动选择配置顺序里第一个在线供应商；显式指定的离线供应商会直接尝试并返回真实错误；未知 id 返回 unknown_provider，已禁用返回 provider_disabled",
+            "生图供应商 id（见 list_models 的 providers，该列表已按当前令牌的授权范围过滤）。不传则自动选择配置顺序里第一个在线且已授权的供应商；显式指定未授权 id 返回 provider_not_allowed，未知 id 返回 unknown_provider，已禁用返回 provider_disabled；离线供应商会直接尝试并返回真实错误",
         },
         model: {
           type: "string",
@@ -242,6 +248,11 @@ export const MCP_TOOLS: McpTool[] = [
         size: { type: "string", default: "1024x1024", description: "仅 animated 之外生效；动图固定 512x512" },
         model: { type: "string", default: "gpt-6.2-astra" },
         image_model: { type: "string", default: "gpt-image-2.6-sunburst" },
+        provider: {
+          type: "string",
+          description:
+            "指定供应商 id（可选，仅能使用令牌已授权的供应商）。静态贴纸需要支持透明背景的供应商（responses 或 gemini）；animated 与 skill=meme-sticker 只接受 responses。不传则按授权集合自动选第一个在线可用供应商",
+        },
         reference_image: IMAGE_REF_SCHEMA,
         skill: {
           type: "string",
@@ -335,13 +346,13 @@ function mapOpenRouterQuality(quality: string | undefined): "auto" | "low" | "me
     : "auto";
 }
 
-async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
+async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = {}): Promise<ToolResult> {
   const prompt = asString(args.prompt);
   if (!prompt) return { content: [text("缺少 prompt")], isError: true };
 
   let provider: ImageProvider;
   try {
-    provider = await selectProvider({ id: asString(args.provider) ?? null });
+    provider = await selectProvider({ id: asString(args.provider) ?? null, allowedIds: ctx.providerIds });
   } catch (err) {
     const p = errorPayload(err);
     return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
@@ -777,8 +788,8 @@ function runEstimate(args: Record<string, unknown>): ToolResult {
   };
 }
 
-async function runListModels(): Promise<ToolResult> {
-  const snapshot = await describeProviders();
+async function runListModels(ctx: McpCallContext = {}): Promise<ToolResult> {
+  const snapshot = await describeProviders({ allowedIds: ctx.providerIds });
   const mainline = [...new Set(snapshot.providers.flatMap((p) => p.mainlineModels))];
   const image = [...new Set(snapshot.providers.flatMap((p) => p.models))];
   return {
@@ -790,6 +801,8 @@ async function runListModels(): Promise<ToolResult> {
             order: snapshot.order,
             defaultProviderId: snapshot.defaultProviderId,
             onlineResponsesProviderId: snapshot.onlineResponsesProviderId,
+            restricted: snapshot.restricted,
+            allowedProviderIds: snapshot.allowedProviderIds,
             mainline,
             image,
             fetchedAt: new Date().toISOString(),
@@ -850,7 +863,12 @@ function runListRuns(args: Record<string, unknown>): ToolResult {
 }
 
 
-async function runMemeStickerSkill(character: string, styleId: string, args: Record<string, unknown>): Promise<ToolResult> {
+async function runMemeStickerSkill(
+  character: string,
+  styleId: string,
+  args: Record<string, unknown>,
+  ctx: McpCallContext = {},
+): Promise<ToolResult> {
   const style = STICKER_STYLES.find((s) => s.id === styleId) ?? STICKER_STYLES[0];
   const qualityRaw = asString(args.quality);
   const quality = qualityRaw === "low" || qualityRaw === "medium" ? qualityRaw : "high";
@@ -868,6 +886,8 @@ async function runMemeStickerSkill(character: string, styleId: string, args: Rec
       size: "1536x1024",
       referenceDataUrl: refs[0]?.kind === "data" ? refs[0].dataUrl : null,
       language: asString(args.language) === "en" ? "en" : "zh",
+      providerId: asString(args.provider) ?? null,
+      allowedProviderIds: ctx.providerIds,
     });
   } catch (err) {
     const p = errorPayload(err);
@@ -912,7 +932,7 @@ async function runMemeStickerSkill(character: string, styleId: string, args: Rec
   return { content, isError: result.items.length === 0 };
 }
 
-async function runStickerPack(args: Record<string, unknown>): Promise<ToolResult> {
+async function runStickerPack(args: Record<string, unknown>, ctx: McpCallContext = {}): Promise<ToolResult> {
   const character = asString(args.character);
   if (!character) return { content: [text("缺少 character（角色描述）")], isError: true };
 
@@ -920,7 +940,7 @@ async function runStickerPack(args: Record<string, unknown>): Promise<ToolResult
   if (!STICKER_STYLES.some((s) => s.id === styleId)) return { content: [text(`未知风格：${styleId}`)], isError: true };
 
   if (asString(args.skill) === "meme-sticker") {
-    return runMemeStickerSkill(character, styleId, args);
+    return runMemeStickerSkill(character, styleId, args, ctx);
   }
 
   const rawExpressions = Array.isArray(args.expressions) ? args.expressions.filter((e): e is string => typeof e === "string") : [];
@@ -953,6 +973,8 @@ async function runStickerPack(args: Record<string, unknown>): Promise<ToolResult
       imageModel: asString(args.image_model) ?? "gpt-image-2.6-sunburst",
       size: mode === "animated" ? "512x512" : asString(args.size) ?? "1024x1024",
       referenceDataUrl,
+      providerId: asString(args.provider) ?? null,
+      allowedProviderIds: ctx.providerIds,
     });
   } catch (err) {
     const p = errorPayload(err);
@@ -1001,21 +1023,21 @@ async function runStickerPack(args: Record<string, unknown>): Promise<ToolResult
   return { content, isError: result.items.length === 0 };
 }
 
-export async function callMcpTool(name: string, args: unknown): Promise<ToolResult> {
+export async function callMcpTool(name: string, args: unknown, ctx: McpCallContext = {}): Promise<ToolResult> {
   const a = asRecord(args);
   switch (name) {
     case "generate_image":
-      return runGenerate(a);
+      return runGenerate(a, ctx);
     case "analyze_image":
       return runAnalyze(a);
     case "estimate_vision_tokens":
       return runEstimate(a);
     case "list_models":
-      return runListModels();
+      return runListModels(ctx);
     case "get_asset":
       return runGetAsset(a);
     case "generate_sticker_pack":
-      return runStickerPack(a);
+      return runStickerPack(a, ctx);
     case "list_runs":
       return runListRuns(a);
     default:
@@ -1037,12 +1059,12 @@ function initializeResult(params: unknown): unknown {
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
     instructions:
-      "OpenAI 图像与视觉工作台。generate_image 生成或编辑图片（返回图片本身）；analyze_image 看图回答问题；estimate_vision_tokens 离线预估视觉 token；list_models 列出可用模型；get_asset 取回历史图片；list_runs 查看调用历史。所有调用都会记录到本工作台的历史里。",
+      "OpenAI 图像与视觉工作台。generate_image 生成或编辑图片（返回图片本身）；analyze_image 看图回答问题；estimate_vision_tokens 离线预估视觉 token；list_models 列出当前令牌可用（受授权范围限制）的供应商与模型；get_asset 取回历史图片；list_runs 查看调用历史。生成前建议先 list_models 查看 providers（含 id、协议、在线状态、模型），再用 generate_image 的 provider 参数选择；不传 provider 时按授权集合里第一个在线供应商执行。所有调用都会记录到本工作台的历史里。",
   };
 }
 
 /** 处理单条 JSON-RPC 消息；通知返回 null */
-export async function handleMcpMessage(raw: unknown): Promise<JsonRpcResponse | null> {
+export async function handleMcpMessage(raw: unknown, ctx: McpCallContext = {}): Promise<JsonRpcResponse | null> {
   const msg = asRecord(raw);
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
   const id = typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
@@ -1070,7 +1092,7 @@ export async function handleMcpMessage(raw: unknown): Promise<JsonRpcResponse | 
       const params = asRecord(msg.params);
       const name = asString(params.name);
       if (!name) return rpcError(id, -32602, "tools/call 需要 params.name");
-      const result = await callMcpTool(name, params.arguments ?? {});
+      const result = await callMcpTool(name, params.arguments ?? {}, ctx);
       return rpcResult(id, result);
     }
     case "resources/list":

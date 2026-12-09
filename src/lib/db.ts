@@ -61,6 +61,8 @@ export interface ApiTokenRecord {
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
+  /** JSON 数组字符串：允许使用的供应商 id；NULL = 全部供应商 */
+  provider_ids?: string | null;
 }
 
 const SCHEMA = `
@@ -106,7 +108,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   token_hash   TEXT NOT NULL UNIQUE,
   created_at   TEXT NOT NULL,
   last_used_at TEXT,
-  revoked_at   TEXT
+  revoked_at   TEXT,
+  provider_ids TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON api_tokens(token_hash);
 CREATE TABLE IF NOT EXISTS providers (
@@ -130,6 +133,17 @@ CREATE TABLE IF NOT EXISTS app_meta (
 
 const g = globalThis as unknown as { __studioDb?: DatabaseSync };
 
+/** 旧库迁移：给已有表补新列（node:sqlite 没有 IF NOT EXISTS 的 ALTER，先查 table_info） */
+function ensureColumn(db: DatabaseSync, table: string, column: string, ddl: string): void {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+  if (rows.some((r) => r.name === column)) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  } catch {
+    /* 并发启动时另一个进程已经加过了 */
+  }
+}
+
 export function getDb(): DatabaseSync {
   if (!g.__studioDb) {
     const dbFile = absPath(ENV.dbPath);
@@ -137,6 +151,8 @@ export function getDb(): DatabaseSync {
     fs.mkdirSync(absPath(ENV.imageDir), { recursive: true });
     const db = new DatabaseSync(dbFile);
     db.exec(SCHEMA);
+    // 令牌的供应商授权（NULL = 全部供应商）
+    ensureColumn(db, "api_tokens", "provider_ids", "provider_ids TEXT");
     g.__studioDb = db;
   }
   return g.__studioDb;
@@ -297,10 +313,19 @@ export function getAsset(id: string): AssetRecord | null {
 export function insertApiToken(rec: ApiTokenRecord): ApiTokenRecord {
   getDb()
     .prepare(
-      `INSERT INTO api_tokens (id, name, prefix, token_hash, created_at, last_used_at, revoked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO api_tokens (id, name, prefix, token_hash, created_at, last_used_at, revoked_at, provider_ids)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(rec.id, rec.name, rec.prefix, rec.token_hash, rec.created_at, rec.last_used_at, rec.revoked_at);
+    .run(
+      rec.id,
+      rec.name,
+      rec.prefix,
+      rec.token_hash,
+      rec.created_at,
+      rec.last_used_at,
+      rec.revoked_at,
+      rec.provider_ids ?? null,
+    );
   return rec;
 }
 
@@ -315,6 +340,22 @@ export function findApiTokenByHash(hash: string): ApiTokenRecord | null {
     | ApiTokenRecord
     | undefined;
   return row ?? null;
+}
+
+/** 更新令牌的供应商授权（null = 全部） */
+export function updateApiTokenProviders(id: string, providerIds: string[] | null): boolean {
+  const res = getDb()
+    .prepare(`UPDATE api_tokens SET provider_ids = ? WHERE id = ? AND revoked_at IS NULL`)
+    .run(providerIds === null ? null : JSON.stringify(providerIds), id);
+  return Number(res.changes) > 0;
+}
+
+/** 更新令牌名称（空则不改） */
+export function updateApiTokenName(id: string, name: string): boolean {
+  const res = getDb()
+    .prepare(`UPDATE api_tokens SET name = ? WHERE id = ? AND revoked_at IS NULL`)
+    .run(name, id);
+  return Number(res.changes) > 0;
 }
 
 export function touchApiToken(id: string): void {

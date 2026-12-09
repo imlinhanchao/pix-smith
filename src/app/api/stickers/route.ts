@@ -3,7 +3,7 @@ import { fail, unauthorized } from "@/lib/api";
 import { errorPayload } from "@/lib/openai";
 import { selectTransparentProvider } from "@/lib/providers";
 import { currentUser } from "@/lib/auth";
-import { authenticateRequest } from "@/lib/tokens";
+import { authenticateRequest, tokenProviderIds } from "@/lib/tokens";
 import {
   STICKER_EXPRESSIONS,
   STICKER_STYLES,
@@ -27,9 +27,11 @@ function asString(v: unknown): string | undefined {
 }
 
 export async function POST(req: NextRequest) {
+  let allowedProviderIds: string[] | null = null;
   if (!(await currentUser())) {
     const auth = authenticateRequest(req);
     if (!auth.ok) return unauthorized();
+    allowedProviderIds = tokenProviderIds(auth.token);
   }
 
   let body: Record<string, unknown>;
@@ -53,7 +55,11 @@ export async function POST(req: NextRequest) {
   // 表情包需要透明背景（responses / Gemini）；指定了供应商就用它，否则自动选在线透明供应商
   let stickerProvider;
   try {
-    stickerProvider = await selectTransparentProvider({ id: providerId ?? null, noGemini: mode === "animated" });
+    stickerProvider = await selectTransparentProvider({
+      id: providerId ?? null,
+      noGemini: mode === "animated",
+      allowedIds: allowedProviderIds,
+    });
   } catch (err) {
     const p = errorPayload(err);
     return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
@@ -118,6 +124,7 @@ export async function POST(req: NextRequest) {
     size: requestedSize,
     referenceDataUrl: referenceRaw ?? null,
     providerId: providerId ?? null,
+    allowedProviderIds,
   };
 
   const stream = new ReadableStream<Uint8Array>({

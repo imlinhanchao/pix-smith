@@ -45,6 +45,8 @@ export interface StickerPackOptions {
   customStylePrompt?: string | null;
   /** 指定使用的供应商（右上角全局选择的那个）；不传则自动选在线透明供应商 */
   providerId?: string | null;
+  /** 令牌授权集合（MCP 用）：null/undefined = 不限制 */
+  allowedProviderIds?: string[] | null;
 }
 
 export interface StickerItem {
@@ -313,7 +315,11 @@ export async function generateStickerPack(
   estimatedCostUsd: number;
 }> {
   // 表情包需要透明背景：responses 或 Gemini（Nano Banana 3 原生透明）；动态 GIF 只支持 responses
-  const provider = await selectTransparentProvider({ id: opts.providerId ?? null, noGemini: opts.mode === "animated" });
+  const provider = await selectTransparentProvider({
+    id: opts.providerId ?? null,
+    noGemini: opts.mode === "animated",
+    allowedIds: opts.allowedProviderIds,
+  });
   const packId = `pk_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   const style: StickerStylePreset = opts.customStylePrompt
     ? { id: "custom", label: opts.customStylePrompt.slice(0, 30), prompt: opts.customStylePrompt }

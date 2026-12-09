@@ -67,7 +67,7 @@
 | Token / 费用估算 | 两套公式逐步展开（像素上限 → patch → 预算缩放 → 硬上限 → 模型系数），费用按可编辑单价折算 |
 | 表情包工坊 | 逐张生成（透明 PNG / GIF 动图）或 MemeSticker 技能（12 张 512 透明 PNG），支持批量自定义风格与表情标签、整包 ZIP |
 | 历史记录 | SQLite 全量记录，筛选/搜索/分页、请求与响应 JSON、页内大图灯箱、单条与整包 ZIP 下载 |
-| MCP 服务 | 7 个工具：`generate_image`、`generate_sticker_pack`、`analyze_image`、`estimate_vision_tokens`、`list_models`、`get_asset`、`list_runs` |
+| MCP 服务 | 7 个工具：`generate_image`、`generate_sticker_pack`、`analyze_image`、`estimate_vision_tokens`、`list_models`、`get_asset`、`list_runs`；**令牌可限定可用供应商**（`/tokens` 创建时勾选），agent 用 `list_models` 查询授权内的供应商与模型、再用 `provider` 选择 |
 | 登录鉴权 | 单账号（`.env`）、HMAC 签名 httpOnly cookie、登录失败节流、API 401 JSON |
 
 ## 快速开始
@@ -144,7 +144,8 @@ IMAGE_API_KEY=sk-你的key
 - **在线探测**（3.5 秒超时，60 秒缓存）：默认 `GET {base}/models`；Gemini 用 `GET {base}/v1beta/models`；OpenRouter 用 `GET {base}/images/models`。2xx 视为在线并缓存模型 id；400/404/405 视为在线但无模型目录（用兜底列表）；401/403/网络错误视为离线。
 - **自动选择**：不指定供应商时，取排序里第一个「启用且在线」的供应商；全部离线则报错并列出每个供应商的原因。显式指定离线供应商会直接尝试，返回真实错误；指定已禁用的会提示去启用。
 - **Web**：供应商下拉在**页面右上角 header**（全站生效，显示在线状态与延迟），生成页/分析页/表情包页都使用当前选中的供应商；切换后各页模型与参数自动联动。
-- **MCP**：`generate_image` 可选参数 `provider`（id 见 `list_models` 的 `providers`）；不传自动选择；`list_models` 返回所有供应商的 `online` / `models` / `mainlineModels` 等，**不返回 API Key**。
+- **MCP**：`generate_image` / `generate_sticker_pack` 可选参数 `provider`（id 见 `list_models` 的 `providers`）；不传自动选择；`list_models` 返回供应商的 `online` / `models` / `mainlineModels` 等，**不返回 API Key**。
+- **令牌授权**：`/tokens` 创建或编辑令牌时可勾选允许的供应商（默认全部）。令牌调用 MCP 时 `list_models` 只返回授权范围内的供应商（`restricted` / `allowedProviderIds` 标明范围），`generate_image` 传未授权 id 返回 `provider_not_allowed`；`estimate_vision_tokens` 与 `analyze_image` 不受影响。
 - 修改供应商后立即生效（探测缓存会失效），不需要重启服务。
 
 ### 供应商协议
@@ -207,7 +208,7 @@ IMAGE_PROVIDER_GEMINI_KEY=AIza...
 | `/stickers` | 表情包工坊（逐张 / MemeSticker 技能） |
 | `/analyze` | 视觉分析 |
 | `/calculator` | Token 与费用估算 |
-| `/tokens` | MCP 令牌管理与接入片段 |
+| `/tokens` | MCP 令牌管理（含可用供应商授权）与接入片段 |
 | `/history` | 历史记录、大图与下载 |
 
 ## MCP 接入
@@ -274,6 +275,7 @@ npm run test:providers-crud # 供应商 SQLite CRUD 端到端自测（增删改�
 npm run test:gemini    # Gemini 供应商端到端自测（relay 异步任务 / inline_data / MCP / 供应商管理）
 npm run test:grok      # Grok（xAI）供应商端到端自测（同步 b64_json / 单图与多图编辑 / MCP / 能力置灰）
 npm run test:openrouter # OpenRouter 聚合供应商端到端自测（/images/models 探测、/images 生成与 input_references 编辑、MCP、CRUD、能力置灰）
+npm run test:token-scope # MCP 令牌供应商授权端到端自测（白名单/全空/不限制、list_models 收窄、provider_not_allowed、PATCH 生效）
 npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 ```
 
@@ -292,6 +294,7 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | Gemini（Nano Banana 3，真实 key） | Google 官方：1:1/16:9 1K 出图约 8–11s，返回内联 base64；`background: transparent` 得到 1344×756 RGBA 透明 PNG；`inline_data` 参考图编辑正常；MCP `generate_image` + `aspect_ratio/image_size` 正常；中转 flavor 的 E2E（async 任务 + URL）全绿 |
 | 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、Images 下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
 | Grok（xAI，真实 key） | 官方 `grok-imagine-image-2.0`：文生图 16:9/1k 约 10s、编辑（data URL 参考图）约 15s，均返回 b64_json 并落盘；app API 与 MCP `generate_image` 实测通过（done.grok.costUsd 0.04–0.07）；错误/能力置灰 E2E 全绿 |
+| 令牌供应商授权 | mock E2E 12 组全绿：创建 `["alpha"]`/`[]`/不传三种令牌、`list_models` 收窄与 `restricted`/`allowedProviderIds`、`generate_image` 自动选授权供应商、未授权 → `provider_not_allowed`、未知 → `unknown_provider`、空授权 `no_provider`、`PATCH` 实时生效、`generate_sticker_pack` 授权过滤、吊销 401、无明文 token/key；真机用「仅 Grok」令牌实测：list_models 只回 Grok、自动生成成功（$0.04）、传 `default` 被拒 |
 | OpenRouter（mock E2E，暂无真实 key） | 9 段全绿：`/images/models` 真实探测（detail=null）、`POST /images` 全字段（含 background:auto）、`input_references` 单/多图与 file_id 拒绝、>16 张 400、探测失败回退、MCP `meta.openrouter`、providers CRUD、能力置灰、错误归一并无明文 key；获得 key 后即可在 `/providers` 启用 |
 | MCP | 握手/工具列表/生成/分析/取图/整包下载全部通过，吊销后 401 |
 | 生产构建 | 通过（7 个页面 + 22 个 API 路由） |

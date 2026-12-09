@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/tokens";
 import { handleMcpMessage, rpcError, MCP_SERVER_INFO } from "@/lib/mcp";
+import { tokenProviderIds } from "@/lib/tokens";
 import type { JsonRpcResponse } from "@/lib/mcp";
 
 export const runtime = "nodejs";
@@ -60,10 +61,12 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   const messages = Array.isArray(body) ? body : [body];
   const responses: JsonRpcResponse[] = [];
+  // 令牌的供应商授权（null = 全部），MCP 工具只能看到/使用这些供应商
+  const ctx = { providerIds: tokenProviderIds(auth.token) };
 
   for (const message of messages) {
     try {
-      const res = await handleMcpMessage(message);
+      const res = await handleMcpMessage(message, ctx);
       if (res) responses.push(res);
     } catch (err) {
       const id =

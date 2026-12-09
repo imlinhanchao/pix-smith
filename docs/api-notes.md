@@ -241,6 +241,7 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 - **API**：`GET /api/models` 返回 `providers`（含 `online`、`models`、`mainlineModels`、`supports`、`geminiFlavor`）、`order`、`defaultProviderId`、`onlineResponsesProviderId`、`onlineTransparentProviderId`；`POST /api/generate`、`POST /api/analyze`、`POST /api/stickers`、`POST /api/stickers/skill` 均支持可选 `provider`。SSE `done` 按协议带 `provider` 与协议特有字段（`gemini` / `grok` / `openrouter`），历史请求 JSON 里的 `_provider`、`_model` 用于回放。
 - **Web**：右上角 header 的全局供应商下拉（`ProviderSwitcher` + `StudioProviderProvider`）对生成/分析/表情包页同时生效，选中项存 localStorage；各页模型与参数随协议联动。
 - **MCP**：`generate_image` 支持 `provider`、`aspect_ratio`、`image_size`（按协议映射）、`quality`；`list_models` 返回供应商列表与自动选择结果（不回传 API Key）。
+- **令牌授权（MCP 作用域）**：`api_tokens` 表新增 `provider_ids`（JSON 数组；`NULL` = 全部供应商）。`POST /api/tokens` / `PATCH /api/tokens/:id` 接受 `providers: string[] | null`（未知 id → 400 `unknown_provider`；`[]` = 不允许任何供应商）。MCP 路由把令牌的授权集合传给 `handleMcpMessage(raw, { providerIds })`，`describeProviders` / `selectProvider` / `selectTransparentProvider` 都接受 `allowedIds`：`list_models` 按授权过滤并返回 `restricted` / `allowedProviderIds`，`generate_image` / `generate_sticker_pack` 传未授权 id 返回 `provider_not_allowed`（校验顺序：不存在 `unknown_provider` → 禁用 `provider_disabled` → 未授权 `provider_not_allowed`）。`analyze_image` 与 `estimate_vision_tokens` 不受供应商授权影响。
 
 
 ## 10. Gemini 图像供应商（Nano Banana）

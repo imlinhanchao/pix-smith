@@ -92,6 +92,10 @@ export interface ProvidersSnapshot {
   /** 第一个支持透明背景且在线的供应商（responses 或 gemini；表情包工坊用） */
   onlineTransparentProviderId: string | null;
   hasTransparentProvider: boolean;
+  /** 是否按令牌授权做了过滤 */
+  restricted: boolean;
+  /** 令牌允许的供应商 id（null = 全部） */
+  allowedProviderIds: string[] | null;
 }
 
 /** 管理页面用的完整信息（含掩码 key，不含明文） */
@@ -539,8 +543,12 @@ function publicInfo(provider: ImageProvider, probe: ProviderProbe): ProviderPubl
 }
 
 /** 探测所有启用的供应商，给 /api/models 与 MCP list_models 用 */
-export async function describeProviders(opts: { force?: boolean } = {}): Promise<ProvidersSnapshot> {
-  const providers = listProviders();
+export async function describeProviders(
+  opts: { force?: boolean; allowedIds?: string[] | null } = {},
+): Promise<ProvidersSnapshot> {
+  const all = listProviders();
+  const allowed = opts.allowedIds === undefined ? null : opts.allowedIds;
+  const providers = allowed === null ? all : all.filter((p) => allowed.includes(p.id));
   const probes = await Promise.all(providers.map((provider) => probeProvider(provider, { force: opts.force })));
   const publics = providers.map((provider, i) => publicInfo(provider, probes[i]));
   return {
@@ -551,6 +559,8 @@ export async function describeProviders(opts: { force?: boolean } = {}): Promise
     hasResponsesProvider: publics.some((p) => p.mode === "responses"),
     onlineTransparentProviderId: publics.find((p) => p.online && p.supports.transparentBackground)?.id ?? null,
     hasTransparentProvider: publics.some((p) => p.supports.transparentBackground),
+    restricted: allowed !== null,
+    allowedProviderIds: allowed,
   };
 }
 
@@ -599,11 +609,19 @@ export async function describeProvidersAdmin(opts: { force?: boolean } = {}): Pr
 // ---------------------------------------------------------------- 选择
 
 /** 显式指定供应商时不做在线拦截；未指定则自动选顺序里第一个在线的 */
-export async function selectProvider(opts: { id?: string | null; requireMode?: ProviderMode } = {}): Promise<ImageProvider> {
+export async function selectProvider(opts: {
+  id?: string | null;
+  requireMode?: ProviderMode;
+  /** 令牌授权集合：null/undefined = 不限制；[] = 不允许任何供应商 */
+  allowedIds?: string[] | null;
+} = {}): Promise<ImageProvider> {
   const providers = listProviders();
+  const allowed = opts.allowedIds === undefined ? null : opts.allowedIds;
+  const permitted = allowed === null ? providers : providers.filter((p) => allowed.includes(p.id));
   const id = (opts.id ?? "").trim();
 
   if (id) {
+    // 顺序：不存在 → unknown_provider；存在但禁用 → provider_disabled；存在但令牌未授权 → provider_not_allowed
     const provider = providers.find((p) => p.id === id);
     if (!provider) {
       const disabled = getProviderRecord(id);
@@ -615,8 +633,15 @@ export async function selectProvider(opts: { id?: string | null; requireMode?: P
         });
       }
       throw new OpenAIRequestError(400, {
-        message: `未知供应商：${id}（可用：${providers.map((p) => p.id).join(" / ") || "无"}）`,
+        message: `未知供应商：${id}（可用：${permitted.map((p) => p.id).join(" / ") || "无"}）`,
         code: "unknown_provider",
+        type: "configuration_error",
+      });
+    }
+    if (allowed !== null && !allowed.includes(id)) {
+      throw new OpenAIRequestError(400, {
+        message: `令牌未授权使用供应商 ${id}（可用：${allowed.join(" / ") || "无"}）`,
+        code: "provider_not_allowed",
         type: "configuration_error",
       });
     }
@@ -630,13 +655,15 @@ export async function selectProvider(opts: { id?: string | null; requireMode?: P
     return provider;
   }
 
-  const candidates = providers.filter((p) => !opts.requireMode || p.mode === opts.requireMode);
+  const candidates = permitted.filter((p) => !opts.requireMode || p.mode === opts.requireMode);
   if (candidates.length === 0) {
     throw new OpenAIRequestError(400, {
       message:
-        opts.requireMode === "responses"
-          ? "没有可用的 Responses 供应商：表情包等需要透明背景的功能至少要配置一个启用的 responses 供应商"
-          : "没有可用的生图供应商：请在 /providers 页面添加供应商",
+        allowed !== null
+          ? `当前令牌没有可用的${opts.requireMode === "responses" ? " Responses " : ""}供应商：请在令牌授权里勾选至少一个${opts.requireMode === "responses" ? " responses 协议" : "启用的"}供应商`
+          : opts.requireMode === "responses"
+            ? "没有可用的 Responses 供应商：表情包等需要透明背景的功能至少要配置一个启用的 responses 供应商"
+            : "没有可用的生图供应商：请在 /providers 页面添加供应商",
       code: "no_provider",
       type: "configuration_error",
     });
@@ -659,10 +686,18 @@ export async function selectProvider(opts: { id?: string | null; requireMode?: P
  * 表情包等需要透明背景的功能：在「支持透明背景」的供应商（responses / gemini）里自动挑第一个在线的。
  * 传 noGemini 时只考虑 responses（例如需要 GIF 动图的场景，Gemini 不支持 GIF）。
  */
-export async function selectTransparentProvider(opts: { id?: string | null; noGemini?: boolean } = {}): Promise<ImageProvider> {
+export async function selectTransparentProvider(opts: {
+  id?: string | null;
+  noGemini?: boolean;
+  /** 令牌授权集合：null/undefined = 不限制；[] = 不允许任何供应商 */
+  allowedIds?: string[] | null;
+} = {}): Promise<ImageProvider> {
   const all = listProviders();
+  const allowed = opts.allowedIds === undefined ? null : opts.allowedIds;
+  const permitted = allowed === null ? all : all.filter((p) => allowed.includes(p.id));
   const explicitId = (opts.id ?? "").trim();
   if (explicitId) {
+    // 顺序：不存在 → unknown_provider；存在但禁用 → provider_disabled；存在但令牌未授权 → provider_not_allowed
     const provider = all.find((p) => p.id === explicitId);
     if (!provider) {
       const disabled = getProviderRecord(explicitId);
@@ -676,6 +711,13 @@ export async function selectTransparentProvider(opts: { id?: string | null; noGe
       throw new OpenAIRequestError(400, {
         message: `未知供应商：${explicitId}`,
         code: "unknown_provider",
+        type: "configuration_error",
+      });
+    }
+    if (allowed !== null && !allowed.includes(explicitId)) {
+      throw new OpenAIRequestError(400, {
+        message: `令牌未授权使用供应商 ${explicitId}（可用：${allowed.join(" / ") || "无"}）`,
+        code: "provider_not_allowed",
         type: "configuration_error",
       });
     }
@@ -696,7 +738,7 @@ export async function selectTransparentProvider(opts: { id?: string | null; noGe
     return provider;
   }
 
-  const providers = all.filter(
+  const providers = permitted.filter(
     (p) => supportsFor(p.mode).transparentBackground && !(opts.noGemini && p.mode === "gemini"),
   );
   if (providers.length === 0) {

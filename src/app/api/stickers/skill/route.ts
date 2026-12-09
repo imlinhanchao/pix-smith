@@ -3,7 +3,7 @@ import { fail, unauthorized } from "@/lib/api";
 import { errorPayload } from "@/lib/openai";
 import { selectProvider } from "@/lib/providers";
 import { currentUser } from "@/lib/auth";
-import { authenticateRequest } from "@/lib/tokens";
+import { authenticateRequest, tokenProviderIds } from "@/lib/tokens";
 import { STICKER_STYLES } from "@/lib/sticker-presets";
 import { KEY_COLORS, generateMemeStickerPack, type MemeStickerEvent, type MemeStickerOptions } from "@/lib/skills/meme-sticker";
 
@@ -22,9 +22,11 @@ function asString(v: unknown): string | undefined {
 }
 
 export async function POST(req: NextRequest) {
+  let allowedProviderIds: string[] | null = null;
   if (!(await currentUser())) {
     const auth = authenticateRequest(req);
     if (!auth.ok) return unauthorized();
+    allowedProviderIds = tokenProviderIds(auth.token);
   }
 
   let body: Record<string, unknown>;
@@ -37,7 +39,7 @@ export async function POST(req: NextRequest) {
   const providerId = asString(body.provider);
   // MemeSticker 技能依赖 Responses（贴纸表 + 切图），指定了供应商就用它
   try {
-    await selectProvider({ id: providerId ?? null, requireMode: "responses" });
+    await selectProvider({ id: providerId ?? null, requireMode: "responses", allowedIds: allowedProviderIds });
   } catch (err) {
     const p = errorPayload(err);
     return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
@@ -87,6 +89,7 @@ export async function POST(req: NextRequest) {
     referenceDataUrl: referenceRaw ?? null,
     language,
     providerId: providerId ?? null,
+    allowedProviderIds,
   };
 
   const stream = new ReadableStream<Uint8Array>({

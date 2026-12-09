@@ -130,6 +130,10 @@ src/lib/                           Lead       共享库（providers / capabiliti
 
 `GET/POST /api/providers`、`PATCH/DELETE /api/providers/:id`、`POST /api/providers/:id/test`、`PUT /api/providers/order`；Key 只返回 `keyMasked`，更新时留空表示不覆盖。
 
+### MCP 令牌接口（`/tokens` 页用）
+
+`GET /api/tokens`（每项含 `providers: string[] | null`，`null` = 全部）、`POST /api/tokens`（body `{ name?, providers? }`，未知 id → 400 `unknown_provider`）、`PATCH /api/tokens/:id`（改 `providers` / `name`）、`DELETE /api/tokens/:id`（吊销）。令牌的供应商授权会传给 MCP：`list_models` 只返回授权内供应商（附 `restricted` / `allowedProviderIds`），`generate_image` / `generate_sticker_pack` 传未授权 id 返回 `provider_not_allowed`。
+
 ### GET `/api/runs` —— 历史列表（B 用）
 
 查询参数：`kind=generate|analyze`、`q=关键词`、`limit`（≤100）、`offset`。

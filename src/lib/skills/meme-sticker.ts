@@ -62,6 +62,8 @@ export interface MemeStickerOptions {
   language: string;
   /** 指定使用的 Responses 供应商（右上角全局选择的那个）；不传则自动选在线供应商 */
   providerId?: string | null;
+  /** 令牌授权集合（MCP 用）：null/undefined = 不限制 */
+  allowedProviderIds?: string[] | null;
 }
 
 export interface MemeStickerItem {
@@ -207,7 +209,11 @@ export async function generateMemeStickerPack(
   failedSheets: string[];
 }> {
   // 贴纸表需要透明背景，只有 Responses 供应商支持；自动选一个在线的
-  const provider = await selectProvider({ id: opts.providerId ?? null, requireMode: "responses" });
+  const provider = await selectProvider({
+    id: opts.providerId ?? null,
+    requireMode: "responses",
+    allowedIds: opts.allowedProviderIds,
+  });
   const packId = `ms_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   onEvent({ type: "start", packId, total: 12, skill: "meme-sticker", source: MEME_STICKER_SOURCE });
 

@@ -6,6 +6,7 @@
 - 端点：`POST http://<host>:3100/api/mcp`
 - 认证：`Authorization: Bearer mcp_xxxxxxxx`（也兼容 `x-api-key`）
 - 令牌在页面 **/tokens（Agent 接入）** 创建，只显示一次，库里存 SHA-256 哈希；可随时吊销。
+- **令牌可限定供应商**：创建时勾选允许的供应商（默认「全部供应商」）。令牌只能看到/使用被授权的供应商——`list_models` 返回的 `providers`、`order`、`defaultProviderId` 都按授权范围收窄，并带 `restricted` / `allowedProviderIds`；`generate_image` / `generate_sticker_pack` 传未授权 id 会返回 `provider_not_allowed`。授权可以随时在页面上「编辑授权」（`PATCH /api/tokens/:id`）。
 
 ## 1. 协议要点
 
@@ -49,7 +50,7 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `prompt` | string | 必填 | 画面描述；带参考图时描述要改什么 |
-| `provider` | string | 自动选择 | 生图供应商 id（见 `list_models.providers`）；不传则选第一个在线供应商 |
+| `provider` | string | 自动选择 | 生图供应商 id（见 `list_models.providers`，该列表已按令牌授权收窄）；不传则选授权集合里第一个在线供应商；未授权 → `provider_not_allowed` |
 | `aspect_ratio` | string | `1:1` | Gemini / Grok / OpenRouter：宽高比（Gemini 只支持 `1:1/2:3/3:2/3:4/4:3/4:5/5:4/9:16/16:9/21:9`；Grok/OpenRouter 枚举更宽，含 `auto`） |
 | `image_size` | enum | `2K` | Gemini：`1K/2K/4K/8K`（8K 仅部分模型）；Grok：`1K/1.5K/2K`（4K/8K 按 2K）；OpenRouter：尺寸档 `1K/1.5K/2K/2.5K/3.5K/4K` |
 | `model` | string | `gpt-6.2-astra` | Responses 供应商的主模型（其它协议忽略；可传图像模型名，会自动映射到 `image_model`） |
@@ -86,12 +87,13 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 | `frame_count` | integer | `4` | 仅 animated，2–16 帧（每帧 512×512、200ms） |
 | `quality` | enum | `medium` | `low/medium/high` |
 | `size` | string | `1024x1024` | 静态尺寸，总像素不能低于 655,360 |
+| `provider` | string | 自动选择 | 指定供应商 id（仅限令牌已授权的供应商）；静态贴纸需要透明背景供应商（`responses`/`gemini`），`animated` 与 `skill` 只接受 `responses`；未授权 → `provider_not_allowed` |
 | `reference_image` | object | — | `{url}`/`{data_url}` 角色设定图，给了就作为一致性锚点 |
 | `skill` | `"meme-sticker"` | — | 走 MemeSticker 技能：2 张 3×2 贴纸表 → 自动切 12 张 512 透明 PNG；启用时忽略 `expressions` |
 
 一致性策略：先出一张角色基准图（动画模式必出；静态模式第 1 张兼任），后续每张都把它作为 `input_image` 参考，只改表情/动作。
 返回：一块 JSON 元数据（packId、items、assetId、usage）+ **每张贴纸各一块 image content**。
-`skill: "meme-sticker"` 时返回 12 张 + 两张原始贴纸表的 assetId（可用 `get_asset` 取回）。`IMAGE_API_MODE=images` 时该工具直接返回错误（兼容协议不支持透明背景与遮罩）。
+`skill: "meme-sticker"` 时返回 12 张 + 两张原始贴纸表的 assetId（可用 `get_asset` 取回）。没有任何支持透明背景的在线供应商时该工具返回错误（`Images`/`Grok`/`OpenRouter` 协议都不支持透明背景）。
 
 ### `estimate_vision_tokens` —— 离线预估视觉 token
 
@@ -99,7 +101,7 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 
 ### `list_models` —— 列出供应商与模型
 
-返回 `{ providers[], order[], defaultProviderId, onlineResponsesProviderId, mainline[], image[], fetchedAt }`。每个 provider：`{ id, label, mode, base, online, latencyMs, detail, models, mainlineModels, generationsPath, editsPath, asyncTasks, supports }`；`defaultProviderId` 即自动选择结果，`generate_image` 的 `provider` 参数取这里的 `id`。供应商的 API Key 存在服务端 SQLite（`data/app.db`），**不会出现在任何 MCP 返回里**；增删改请用 Web 的 `/providers` 页面。
+返回 `{ providers[], order[], defaultProviderId, onlineResponsesProviderId, restricted, allowedProviderIds, mainline[], image[], fetchedAt }`。每个 provider：`{ id, label, mode, base, online, latencyMs, detail, models, mainlineModels, generationsPath, editsPath, asyncTasks, supports, geminiFlavor }`；`defaultProviderId` 即自动选择结果（授权范围内第一个在线供应商），`generate_image` 的 `provider` 参数取这里的 `id`。`restricted=true` 表示该令牌限定了供应商，`allowedProviderIds` 是允许的 id 列表（`null` = 全部）。供应商的 API Key 存在服务端 SQLite（`data/app.db`），**不会出现在任何 MCP 返回里**；增删改请用 Web 的 `/providers` 页面。
 
 ### `get_asset` —— 取回历史图片
 
