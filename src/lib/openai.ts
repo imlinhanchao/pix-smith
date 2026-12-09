@@ -70,7 +70,7 @@ export interface ProviderEndpoint {
   base: string;
   key: string;
   /** 协议：Gemini 官方端点用 x-goog-api-key，其它用 Authorization: Bearer */
-  mode?: "responses" | "images" | "gemini" | "grok";
+  mode?: "responses" | "images" | "gemini" | "grok" | "openrouter";
 }
 
 /** 任意生图供应商的 fetch 包装：注入该供应商的 base/key、超时与错误数据 */

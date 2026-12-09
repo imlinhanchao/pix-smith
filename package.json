@@ -13,7 +13,8 @@
     "test:providers": "node scripts/test-providers.mjs",
     "test:providers-crud": "node scripts/test-providers-crud.mjs",
     "test:gemini": "node scripts/test-gemini.mjs",
-    "test:grok": "node scripts/test-grok.mjs"
+    "test:grok": "node scripts/test-grok.mjs",
+    "test:openrouter": "node scripts/test-openrouter.mjs"
   },
   "dependencies": {
     "next": "15.5.29",

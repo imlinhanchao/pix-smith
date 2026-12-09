@@ -28,7 +28,7 @@ import { ENV, setting } from "./env";
 import { FALLBACK_IMAGE, FALLBACK_MAINLINE, sortImageIds, sortMainlineIds, splitModelIds } from "./models";
 import { OpenAIRequestError, providerFetch } from "./openai";
 
-export type ProviderMode = "responses" | "images" | "gemini" | "grok";
+export type ProviderMode = "responses" | "images" | "gemini" | "grok" | "openrouter";
 
 export interface ProviderSupports {
   partialImages: boolean;
@@ -123,6 +123,10 @@ const MAX_LABEL = 60;
 const stripSlash = (base: string): string => base.replace(/\/+$/, "");
 
 export function supportsFor(mode: ProviderMode): ProviderSupports {
+  if (mode === "openrouter") {
+    // OpenRouter 统一图像 API：是否支持透明/参考图取决于具体模型，供应商层保守按不支持透明处理
+    return { partialImages: false, transparentBackground: false, fileIdRefs: false, mask: false, svg: false };
+  }
   if (mode === "grok") {
     // Grok Imagine：同步 Images API；不支持透明背景/过程图/遮罩/file_id
     return { partialImages: false, transparentBackground: false, fileIdRefs: false, mask: false, svg: false };
@@ -156,6 +160,9 @@ export function providerPaths(provider: Pick<ImageProvider, "mode" | "base">): {
   if (provider.mode === "grok") {
     return { generationsPath: "/images/generations", editsPath: "/images/edits", asyncTasks: false };
   }
+  if (provider.mode === "openrouter") {
+    return { generationsPath: "/images", editsPath: "/images", asyncTasks: false };
+  }
   if (provider.mode === "gemini") {
     const google = geminiFlavor(provider) === "google";
     return {
@@ -187,7 +194,7 @@ function recordToProvider(rec: ProviderRecord): ImageProvider {
   return {
     id: rec.id,
     label: rec.label,
-    mode: (rec.mode === "images" || rec.mode === "gemini" || rec.mode === "grok" ? rec.mode : "responses") as ProviderMode,
+    mode: (rec.mode === "images" || rec.mode === "gemini" || rec.mode === "grok" || rec.mode === "openrouter" ? rec.mode : "responses") as ProviderMode,
     base: stripSlash(rec.base),
     key: rec.api_key,
     configuredModels: models,
@@ -210,7 +217,7 @@ function envSeedProviders(): ImageProvider[] {
     setting(`IMAGE_PROVIDER_${id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_${suffix}`);
   const modeOf = (raw: string, fallback: ProviderMode): ProviderMode => {
     const v = raw.toLowerCase();
-    return v === "images" || v === "responses" || v === "gemini" || v === "grok" ? v : fallback;
+    return v === "images" || v === "responses" || v === "gemini" || v === "grok" || v === "openrouter" ? v : fallback;
   };
   const idRe = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -233,7 +240,9 @@ function envSeedProviders(): ImageProvider[] {
               ? "https://generativelanguage.googleapis.com"
               : mode === "grok"
                 ? "https://api.x.ai/v1"
-                : ENV.openaiBase),
+                : mode === "openrouter"
+                  ? "https://openrouter.ai/api/v1"
+                  : ENV.openaiBase),
       ),
       key:
         providerEnv(id, "KEY") ||
@@ -243,7 +252,9 @@ function envSeedProviders(): ImageProvider[] {
             ? setting("GEMINI_API_KEY")
             : mode === "grok"
               ? setting("XAI_API_KEY")
-              : ENV.openaiKey),
+              : mode === "openrouter"
+                ? setting("OPENROUTER_API_KEY")
+                : ENV.openaiKey),
       configuredModels: splitList(providerEnv(id, "MODELS")),
       sortOrder: 0,
       enabled: true,
@@ -377,7 +388,8 @@ export async function probeProvider(
     result = { online: false, latencyMs: null, detail: "未配置 API key", checkedAt: Date.now(), probeModels: null };
   } else {
     try {
-      const probePath = provider.mode === "gemini" ? "/v1beta/models" : "/models";
+      const probePath =
+        provider.mode === "gemini" ? "/v1beta/models" : provider.mode === "openrouter" ? "/images/models" : "/models";
       const res = await providerFetch(provider, probePath, { method: "GET", timeoutMs: opts.timeoutMs ?? PROBE_TIMEOUT_MS });
       const latencyMs = Date.now() - started;
       const text = await res.text().catch(() => "");
@@ -430,6 +442,14 @@ export async function probeProvider(
 }
 
 const GEMINI_IMAGE_RE = /(image|banana|imagen)/i;
+const OPENROUTER_FALLBACK_MODELS = [
+  "openai/gpt-image-2.6-sunburst",
+  "bytedance-seed/seedream-4.5",
+  "black-forest-labs/flux-3-1-image",
+  "ideogram/ideogram-v4.6",
+  "recraft/recraft-v4.1",
+  "qwen/qwen-image-3",
+];
 const GEMINI_FALLBACK_MODELS = [
   "gemini-nano-banana-3",
   "gemini-nano-banana-2.1",
@@ -469,7 +489,12 @@ function publicInfo(provider: ImageProvider, probe: ProviderProbe): ProviderPubl
   const split = probe.probeModels ? splitModelIds(probe.probeModels) : { image: [], mainline: [] };
   let models: string[];
   let mainlineModels: string[];
-  if (provider.mode === "grok") {
+  if (provider.mode === "openrouter") {
+    const probed = (probe.probeModels ?? []).filter((id) => !/video/i.test(id));
+    const merged = provider.configuredModels.length > 0 ? provider.configuredModels : probed;
+    models = merged.length > 0 ? [...new Set(merged)].slice(0, 80) : [...OPENROUTER_FALLBACK_MODELS];
+    mainlineModels = [];
+  } else if (provider.mode === "grok") {
     const probed = (probe.probeModels ?? []).filter(
       (id) => /imagine/i.test(id) && /image/i.test(id) && !/video/i.test(id),
     );
@@ -745,8 +770,14 @@ function normalizeLabel(input: unknown): string {
 
 function normalizeMode(input: unknown): ProviderMode {
   const mode = typeof input === "string" ? input.trim().toLowerCase() : "";
-  if (mode !== "responses" && mode !== "images" && mode !== "gemini" && mode !== "grok") {
-    throw invalid('协议必须是 "responses"、"images"、"gemini" 或 "grok"', "invalid_mode");
+  if (
+    mode !== "responses" &&
+    mode !== "images" &&
+    mode !== "gemini" &&
+    mode !== "grok" &&
+    mode !== "openrouter"
+  ) {
+    throw invalid('协议必须是 "responses"、"images"、"gemini"、"grok" 或 "openrouter"', "invalid_mode");
   }
   return mode;
 }
@@ -754,7 +785,9 @@ function normalizeMode(input: unknown): ProviderMode {
 /** Gemini 的 base 是主机地址：容忍用户多填了 /v1 或 /v1beta */
 function normalizeBaseForMode(base: string, mode: ProviderMode): string {
   if (mode === "gemini") return base.replace(/\/(v1beta|v1)$/i, "");
-  if (mode === "grok") return /\/v1$/i.test(base) ? base : `${base.replace(/\/+$/, "")}/v1`;
+  if (mode === "grok" || mode === "openrouter") {
+    return /\/v1$/i.test(base) ? base : `${base.replace(/\/+$/, "")}/v1`;
+  }
   return base;
 }
 

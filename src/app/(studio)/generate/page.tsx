@@ -8,7 +8,12 @@ import {
   DEFAULT_GROK_RESOLUTION,
   GEMINI_ASPECT_RATIOS,
   GEMINI_IMAGE_SIZES,
+  OPENROUTER_ASPECT_RATIOS,
+  OPENROUTER_OUTPUT_FORMATS,
+  OPENROUTER_QUALITIES,
+  OPENROUTER_SIZE_TIERS,
   OUTPUT_FORMATS,
+  DEFAULT_OPENROUTER_SIZE,
   QUALITY_OPTIONS,
   SIZE_PRESETS,
   XAI_ASPECT_RATIOS,
@@ -18,6 +23,7 @@ import {
   buildGenerateRequest,
   buildGrokRequest,
   buildImagesRequest,
+  buildOpenRouterRequest,
   geminiModelPath,
   type GeneratePayload,
   type ImageRef,
@@ -31,6 +37,11 @@ const DEFAULT_MODEL = "gpt-6.2-astra";
 const NEXT_IMAGE_HOST = "gpt-image-2.6-sunburst";
 const GEMINI_FALLBACK_MODELS = ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "nano-banana-pro-preview"];
 const GROK_FALLBACK_MODELS = ["grok-imagine-image-2.0", "grok-imagine-image"];
+const OPENROUTER_FALLBACK_MODELS = [
+  "openai/gpt-image-2.6-sunburst",
+  "bytedance-seed/seedream-4.5",
+  "black-forest-labs/flux-3-1-image",
+];
 
 const EXAMPLES = [
   "Generate an image of gray tabby cat hugging an otter with an orange scarf",
@@ -85,6 +96,14 @@ interface GenResult {
   grok?: {
     aspectRatio?: string | null;
     resolution?: string | null;
+    quality?: string | null;
+    costUsd?: number | null;
+  } | null;
+  /** OpenRouter 模式：服务端回填的模型/画幅/尺寸/质量与费用 */
+  openrouter?: {
+    model?: string | null;
+    aspectRatio?: string | null;
+    size?: string | null;
     quality?: string | null;
     costUsd?: number | null;
   } | null;
@@ -185,6 +204,8 @@ export default function GeneratePage() {
   const abortRef = useRef<AbortController | null>(null);
   /** ?fromRun= 恢复的供应商 id，等全局上下文就绪后应用一次 */
   const [fromRunProviderId, setFromRunProviderId] = useState<string | null>(null);
+  /** 上一轮的供应商 mode，用于识别「切到 OpenRouter」并套用默认参数 */
+  const prevProviderModeRef = useRef<string | undefined>(undefined);
 
   // 供应商统一由全局 header 的 StudioProvider 上下文管理
   const {
@@ -201,16 +222,19 @@ export default function GeneratePage() {
   const imagesMode = providerMode === "images";
   const geminiMode = providerMode === "gemini";
   const grokMode = providerMode === "grok";
+  const openrouterMode = providerMode === "openrouter";
   /** Grok 编辑最多 5 张参考图，其它供应商沿用 16 张上限 */
   const maxRefImages = grokMode ? 5 : 16;
   const base = selectedProvider?.base || (grokMode ? "https://api.x.ai/v1" : "https://api.openai.com/v1");
   const endpointPath = geminiMode
     ? geminiModelPath(params.imageModel)
-    : imagesMode || grokMode
-      ? images.length > 0
-        ? "/images/edits"
-        : "/images/generations"
-      : "/responses";
+    : openrouterMode
+      ? "/images"
+      : imagesMode || grokMode
+        ? images.length > 0
+          ? "/images/edits"
+          : "/images/generations"
+        : "/responses";
   const endpoint = `${base}${endpointPath}`;
   const noOnlineProvider = !providerLoading && providers.length > 0 && !providers.some((p) => p.online);
 
@@ -253,7 +277,9 @@ export default function GeneratePage() {
         ? GEMINI_FALLBACK_MODELS
         : providerMode === "grok"
           ? GROK_FALLBACK_MODELS
-          : catalog.image ?? [];
+          : providerMode === "openrouter"
+            ? OPENROUTER_FALLBACK_MODELS
+            : catalog.image ?? [];
     if (models.length) {
       setParams((p) => {
         const next = pickProviderModel(p.imageModel, models, providerMode === "gemini");
@@ -327,6 +353,42 @@ export default function GeneratePage() {
     });
   }, [selectedProvider?.mode]);
 
+  // ---------- OpenRouter 模式：校验画幅 / 尺寸档 / 质量 / 格式 / 背景 ----------
+  useEffect(() => {
+    if (providerMode !== "openrouter") return;
+    setParams((p) => {
+      const patch: Partial<GenParams> = {};
+      if (!p.aspectRatio || !(OPENROUTER_ASPECT_RATIOS as readonly string[]).includes(p.aspectRatio)) {
+        patch.aspectRatio = "auto";
+      }
+      if (!p.imageSize || !(OPENROUTER_SIZE_TIERS as readonly string[]).includes(p.imageSize)) {
+        patch.imageSize = DEFAULT_OPENROUTER_SIZE;
+      }
+      if (!(OPENROUTER_QUALITIES as readonly string[]).includes(p.quality)) patch.quality = "auto";
+      if (!(OPENROUTER_OUTPUT_FORMATS as readonly string[]).includes(p.outputFormat)) patch.outputFormat = "png";
+      if (p.background !== "auto" && p.background !== "transparent" && p.background !== "opaque") {
+        patch.background = "auto";
+      }
+      return Object.keys(patch).length > 0 ? { ...p, ...patch } : p;
+    });
+  }, [selectedProvider?.mode]);
+
+  // 切到 OpenRouter 时套用该协议的默认参数（?fromRun 回放时保留历史参数，只做上面的合法性校验）
+  useEffect(() => {
+    const prev = prevProviderModeRef.current;
+    prevProviderModeRef.current = providerMode;
+    if (providerMode !== "openrouter" || prev === "openrouter") return;
+    if (new URLSearchParams(window.location.search).get("fromRun")) return;
+    setParams((p) => ({
+      ...p,
+      aspectRatio: "auto",
+      imageSize: DEFAULT_OPENROUTER_SIZE,
+      quality: "auto",
+      outputFormat: "png",
+      background: "auto",
+    }));
+  }, [providerMode]);
+
   // ?fromRun=<id> —— 从历史记录复现参数
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("fromRun");
@@ -351,9 +413,18 @@ export default function GeneratePage() {
         const tools = req.tools as Array<Record<string, unknown>> | undefined;
         // Gemini 历史请求：{ contents, generationConfig, _provider, _model }
         const geminiRequest = Array.isArray(req.contents);
+        // OpenRouter 历史请求：input_references 或 response_format=b64_json + size，且无 image/images
+        const openrouterRequest =
+          !geminiRequest &&
+          !Array.isArray(tools) &&
+          (Array.isArray(req.input_references) ||
+            (req.response_format === "b64_json" && typeof req.size === "string")) &&
+          req.image === undefined &&
+          req.images === undefined;
         // Grok（xAI）历史请求：{ model, prompt, aspect_ratio, resolution, quality?, image/images, _provider, _model }
         const grokRequest =
           !geminiRequest &&
+          !openrouterRequest &&
           !Array.isArray(tools) &&
           typeof req.prompt === "string" &&
           (typeof req.aspect_ratio === "string" || typeof req.resolution === "string");
@@ -361,6 +432,7 @@ export default function GeneratePage() {
         const imagesRequest =
           !geminiRequest &&
           !grokRequest &&
+          !openrouterRequest &&
           !Array.isArray(tools) &&
           typeof req.model === "string" &&
           typeof req.prompt === "string";
@@ -425,6 +497,64 @@ export default function GeneratePage() {
             background: imageConfig.background === "transparent" ? "transparent" : p.background,
           }));
           if (refs.length) setImages(refs);
+        } else if (openrouterRequest) {
+          const rawRefs: unknown[] = Array.isArray(req.input_references)
+            ? (req.input_references as unknown[])
+            : [];
+          const refs: RefImage[] = [];
+          for (const raw of rawRefs) {
+            let ref = "";
+            if (typeof raw === "string") ref = raw;
+            else if (raw && typeof raw === "object") {
+              const obj = raw as Record<string, unknown>;
+              const imageUrl = obj.image_url ?? obj.imageUrl;
+              if (typeof imageUrl === "string") ref = imageUrl;
+              else if (imageUrl && typeof imageUrl === "object") {
+                const u = (imageUrl as Record<string, unknown>).url;
+                if (typeof u === "string") ref = u;
+              }
+              if (!ref) ref = String(obj.url ?? "");
+            }
+            if (!ref) continue;
+            if (ref.startsWith("asset://")) {
+              const assetId = ref.slice("asset://".length);
+              const blobRes = await fetch(`/api/assets/${assetId}`);
+              if (!blobRes.ok) continue;
+              const blob = await blobRes.blob();
+              const dataUrl = await new Promise<string>((resolve) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result));
+                r.readAsDataURL(blob);
+              });
+              const dims = await imageDims(dataUrl);
+              refs.push({ id: uid(), kind: "data", dataUrl, name: "历史参考图", ...dims });
+            } else if (ref.startsWith("data:")) {
+              const dims = await imageDims(ref);
+              refs.push({ id: uid(), kind: "data", dataUrl: ref, name: "历史参考图", ...dims });
+            } else if (/^https?:\/\//i.test(ref)) {
+              refs.push({ id: uid(), kind: "url", url: ref });
+            }
+          }
+          if (typeof req.prompt === "string" && req.prompt) setPrompt(req.prompt);
+          setParams((p) => {
+            const formatRaw = typeof req.output_format === "string" ? req.output_format : "";
+            const bgRaw = typeof req.background === "string" ? req.background : "";
+            return {
+              ...p,
+              imageModel: String(req._model ?? req.model ?? p.imageModel),
+              aspectRatio: typeof req.aspect_ratio === "string" ? req.aspect_ratio : p.aspectRatio ?? "auto",
+              imageSize: typeof req.size === "string" ? req.size : p.imageSize ?? DEFAULT_OPENROUTER_SIZE,
+              quality: typeof req.quality === "string" ? req.quality : p.quality,
+              outputFormat: (OPENROUTER_OUTPUT_FORMATS as readonly string[]).includes(formatRaw)
+                ? (formatRaw as GenParams["outputFormat"])
+                : p.outputFormat,
+              background:
+                bgRaw === "auto" || bgRaw === "transparent" || bgRaw === "opaque"
+                  ? (bgRaw as GenParams["background"])
+                  : p.background,
+            };
+          });
+          if (refs.length) setImages(refs.slice(0, 16));
         } else if (grokRequest) {
           const rawRefs: unknown[] = [];
           if (Array.isArray(req.images)) rawRefs.push(...(req.images as unknown[]));
@@ -681,12 +811,13 @@ export default function GeneratePage() {
     try {
       if (geminiMode) return buildGeminiRequest(payload);
       if (grokMode) return buildGrokRequest(payload);
+      if (openrouterMode) return buildOpenRouterRequest(payload);
       if (imagesMode) return buildImagesRequest(payload);
       return buildGenerateRequest({ ...payload, stream: params.partialImages > 0 });
     } catch {
       return null;
     }
-  }, [geminiMode, grokMode, imagesMode, payload, params.partialImages]);
+  }, [geminiMode, grokMode, openrouterMode, imagesMode, payload, params.partialImages]);
 
   function resetResult() {
     setResult(null);
@@ -720,6 +851,17 @@ export default function GeneratePage() {
     }
     if (grokMode && images.length > maxRefImages) {
       setError({ message: `Grok 编辑最多 ${maxRefImages} 张参考图`, code: "too_many_images" });
+      return;
+    }
+    if (openrouterMode && images.some((img) => img.kind === "file")) {
+      setError({
+        message: "OpenRouter 不支持 file_id 参考图：请移除该参考图，或改用图片 URL / 本地上传",
+        code: "invalid_image_ref",
+      });
+      return;
+    }
+    if (openrouterMode && images.length > 16) {
+      setError({ message: "OpenRouter 最多支持 16 张参考图", code: "too_many_images" });
       return;
     }
     if (!geminiMode && !grokMode && sizeMode === "custom" && sizeIssue) {
@@ -827,6 +969,7 @@ export default function GeneratePage() {
                   : null),
               gemini: (evt.gemini as GenResult["gemini"]) ?? null,
               grok: (evt.grok as GenResult["grok"]) ?? null,
+              openrouter: (evt.openrouter as GenResult["openrouter"]) ?? null,
             });
             setTaskInfo(null);
             setStatusText("完成");
@@ -879,7 +1022,9 @@ export default function GeneratePage() {
       ? GEMINI_FALLBACK_MODELS
       : grokMode
         ? GROK_FALLBACK_MODELS
-        : catalog?.image ?? [];
+        : openrouterMode
+          ? OPENROUTER_FALLBACK_MODELS
+          : catalog?.image ?? [];
   const providerMainlineModels = selectedProvider?.mainlineModels?.length
     ? selectedProvider.mainlineModels
     : catalog?.mainline ?? [];
@@ -896,9 +1041,11 @@ export default function GeneratePage() {
               ? "Gemini · Nano Banana"
               : grokMode
                 ? "Grok · xAI Images"
-                : imagesMode
-                  ? "OpenAI Images 兼容 · 异步任务"
-                  : "Responses API · image_generation"}
+                : openrouterMode
+                  ? "OpenRouter · 聚合图像模型"
+                  : imagesMode
+                    ? "OpenAI Images 兼容 · 异步任务"
+                    : "Responses API · image_generation"}
           </div>
           <h1 className="page-title">生成 / 编辑图像</h1>
           <p className="page-sub">
@@ -911,6 +1058,11 @@ export default function GeneratePage() {
               <>
                 Grok（xAI）同步生图：用 <span className="mono">aspectRatio</span> /{" "}
                 <span className="mono">resolution</span> / <span className="mono">quality</span> 控制画幅；编辑时参考图最多 5 张。
+              </>
+            ) : openrouterMode ? (
+              <>
+                OpenRouter（聚合）：统一 Images API，同步返回 <span className="mono">b64_json</span>；支持 60+ 图像模型，
+                画幅 / 尺寸档 / 质量按模型能力生效。
               </>
             ) : imagesMode ? (
               <>
@@ -1068,7 +1220,7 @@ export default function GeneratePage() {
                   添加
                 </button>
               </div>
-              {imagesMode || geminiMode || grokMode ? null : (
+              {imagesMode || geminiMode || grokMode || openrouterMode ? null : (
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>
                   <input
                     className="input mono"
@@ -1086,6 +1238,11 @@ export default function GeneratePage() {
                   <>
                     Grok 编辑最多 5 张参考图，多图时提示词用 <span className="mono">{"<IMAGE_0>"}</span>、
                     <span className="mono">{"<IMAGE_1>"}</span> 指代；不支持 file_id。
+                  </>
+                ) : openrouterMode ? (
+                  <>
+                    OpenRouter 编辑用 <span className="mono">input_references</span>；支持参考图的模型以官方 catalog 为准，不支持
+                    file_id（最多 16 张）。
                   </>
                 ) : geminiMode ? (
                   <>
@@ -1123,7 +1280,7 @@ export default function GeneratePage() {
                 ）。
               </div>
 
-              {geminiMode || grokMode ? null : imagesMode ? (
+              {geminiMode || grokMode || openrouterMode ? null : imagesMode ? (
                 <div className="field" style={{ marginTop: 16 }}>
                   <label className="label">
                     主模型 <span className="opt">兼容接口不需要</span>
@@ -1150,12 +1307,19 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              <div className="grid-2" style={{ marginTop: 16 }}>
+              <div
+                className="grid-2"
+                style={{
+                  marginTop: 16,
+                  // 没有 action 字段时让图像模型独占整行，避免 slug 被截断
+                  gridTemplateColumns: imagesMode || geminiMode || grokMode || openrouterMode ? "1fr" : undefined,
+                }}
+              >
                 <div className="field">
                   <label className="label" htmlFor="imageModel">
                     图像模型{" "}
                     <span className="opt">
-                      {geminiMode ? "Gemini 的 model" : grokMode ? "Grok 的 model" : imagesMode ? "请求里的 model" : "tools[].model"}
+                      {geminiMode ? "Gemini 的 model" : grokMode ? "Grok 的 model" : openrouterMode ? "OpenRouter 的 model" : imagesMode ? "请求里的 model" : "tools[].model"}
                     </span>
                   </label>
                   <select
@@ -1172,7 +1336,7 @@ export default function GeneratePage() {
                     {imageOptions.includes(params.imageModel) ? null : <option value={params.imageModel}>{params.imageModel}</option>}
                   </select>
                 </div>
-                {imagesMode || geminiMode || grokMode ? null : (
+                {imagesMode || geminiMode || grokMode || openrouterMode ? null : (
                   <div className="field">
                     <label className="label" htmlFor="action">
                       action
@@ -1304,6 +1468,110 @@ export default function GeneratePage() {
                       ))}
                     </select>
                     <div className="hint">仅 grok-imagine-image-2.0 支持</div>
+                  </div>
+                </>
+              ) : openrouterMode ? (
+                <>
+                  <div className="grid-2" style={{ marginTop: 16 }}>
+                    <div className="field">
+                      <label className="label" htmlFor="openrouterAspectRatio">
+                        宽高比 aspectRatio
+                      </label>
+                      <select
+                        id="openrouterAspectRatio"
+                        className="select mono"
+                        value={params.aspectRatio ?? "auto"}
+                        onChange={(e) => setParams((p) => ({ ...p, aspectRatio: e.target.value }))}
+                      >
+                        {OPENROUTER_ASPECT_RATIOS.map((ratio) => (
+                          <option key={ratio} value={ratio}>
+                            {ratio}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="openrouterSize">
+                        尺寸档 size
+                      </label>
+                      <select
+                        id="openrouterSize"
+                        className="select mono"
+                        value={params.imageSize ?? DEFAULT_OPENROUTER_SIZE}
+                        onChange={(e) => setParams((p) => ({ ...p, imageSize: e.target.value }))}
+                      >
+                        {OPENROUTER_SIZE_TIERS.map((tier) => (
+                          <option key={tier} value={tier}>
+                            {tier}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="hint">各模型支持的尺寸档不同，以官方 catalog 为准</div>
+                    </div>
+                  </div>
+                  <div className="grid-3" style={{ marginTop: 16 }}>
+                    <div className="field">
+                      <label className="label" htmlFor="openrouterQuality">
+                        质量 quality
+                      </label>
+                      <select
+                        id="openrouterQuality"
+                        className="select mono"
+                        value={
+                          (OPENROUTER_QUALITIES as readonly string[]).includes(params.quality)
+                            ? params.quality
+                            : "auto"
+                        }
+                        onChange={(e) => setParams((p) => ({ ...p, quality: e.target.value }))}
+                      >
+                        {OPENROUTER_QUALITIES.map((q) => (
+                          <option key={q} value={q}>
+                            {q}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="openrouterFormat">
+                        格式 output_format
+                      </label>
+                      <select
+                        id="openrouterFormat"
+                        className="select mono"
+                        value={
+                          (OPENROUTER_OUTPUT_FORMATS as readonly string[]).includes(params.outputFormat)
+                            ? params.outputFormat
+                            : "png"
+                        }
+                        onChange={(e) =>
+                          setParams((p) => ({ ...p, outputFormat: e.target.value as GenParams["outputFormat"] }))
+                        }
+                      >
+                        {OPENROUTER_OUTPUT_FORMATS.map((f) => (
+                          <option key={f} value={f}>
+                            {f}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="openrouterBackground">
+                        背景 background
+                      </label>
+                      <select
+                        id="openrouterBackground"
+                        className="select mono"
+                        value={params.background}
+                        onChange={(e) =>
+                          setParams((p) => ({ ...p, background: e.target.value as GenParams["background"] }))
+                        }
+                      >
+                        <option value="auto">auto</option>
+                        <option value="transparent">transparent</option>
+                        <option value="opaque">opaque</option>
+                      </select>
+                      <div className="hint">透明是否生效取决于模型</div>
+                    </div>
                   </div>
                 </>
               ) : (
@@ -1647,12 +1915,31 @@ export default function GeneratePage() {
             {result ? (
               <div className="panel-foot">
                 <div className="row wrap" style={{ gap: 8 }}>
-                  {result.size && !geminiMode && !grokMode ? <span className="tag">{result.size}</span> : null}
-                  {result.quality ? <span className="tag">quality: {result.quality}</span> : null}
+                  {result.size && !geminiMode && !grokMode && !openrouterMode ? (
+                    <span className="tag">{result.size}</span>
+                  ) : null}
+                  {result.quality && !openrouterMode ? <span className="tag">quality: {result.quality}</span> : null}
                   {geminiMode || result.gemini ? (
                     <>
                       <span className="tag">aspectRatio: {result.gemini?.aspectRatio ?? params.aspectRatio ?? "1:1"}</span>
                       <span className="tag">imageSize: {result.gemini?.imageSize ?? params.imageSize ?? "2K"}</span>
+                    </>
+                  ) : null}
+                  {openrouterMode || result.openrouter ? (
+                    <>
+                      <span className="tag">model: {result.openrouter?.model ?? params.imageModel}</span>
+                      <span className="tag">
+                        aspectRatio: {result.openrouter?.aspectRatio ?? params.aspectRatio ?? "auto"}
+                      </span>
+                      <span className="tag">
+                        size: {result.openrouter?.size ?? params.imageSize ?? DEFAULT_OPENROUTER_SIZE}
+                      </span>
+                      {result.openrouter?.quality ? (
+                        <span className="tag">quality: {result.openrouter.quality}</span>
+                      ) : null}
+                      {typeof result.openrouter?.costUsd === "number" ? (
+                        <span className="tag">${result.openrouter.costUsd.toFixed(4)}</span>
+                      ) : null}
                     </>
                   ) : null}
                   {grokMode || result.grok ? (
@@ -1679,6 +1966,8 @@ export default function GeneratePage() {
                     <span className="tag">Gemini 模式</span>
                   ) : grokMode ? (
                     <span className="tag">Grok 模式</span>
+                  ) : openrouterMode ? (
+                    <span className="tag">OpenRouter 模式</span>
                   ) : imagesMode ? (
                     <span className="tag">Images 兼容模式</span>
                   ) : null}
@@ -1767,6 +2056,8 @@ export default function GeneratePage() {
                   <CodeTabs body={previewBody} kind="gemini" endpoint={{ base, path: endpointPath }} model={params.imageModel} />
                 ) : grokMode ? (
                   <CodeTabs body={previewBody} kind="grok" endpoint={{ base, path: endpointPath }} />
+                ) : openrouterMode ? (
+                  <CodeTabs body={previewBody} kind="openrouter" endpoint={{ base, path: endpointPath }} />
                 ) : imagesMode ? (
                   <CodeTabs body={previewBody} kind="images" endpoint={{ base, path: endpointPath }} />
                 ) : (
@@ -1783,6 +2074,11 @@ export default function GeneratePage() {
                   <div className="hint" style={{ marginTop: 8 }}>
                     xAI Images API 同步返回 <span className="mono">data[].b64_json</span>，图片由服务端解码后落盘；接口返回的图片 URL
                     是 30 天临时地址。
+                  </div>
+                ) : openrouterMode ? (
+                  <div className="hint" style={{ marginTop: 8 }}>
+                    OpenRouter 同步返回 <span className="mono">data[].b64_json</span> 或 24 小时签名 URL，图片由服务端下载/解码后落盘；
+                    参考图走 <span className="mono">input_references</span>。
                   </div>
                 ) : imagesMode ? (
                   <div className="hint" style={{ marginTop: 8 }}>
@@ -1816,6 +2112,25 @@ export default function GeneratePage() {
                   <li>
                     编辑参考图最多 5 张，多图时提示词用 <span className="mono">{"<IMAGE_0>"}</span>、
                     <span className="mono">{"<IMAGE_1>"}</span> 指代；不支持透明背景与 file_id
+                  </li>
+                </ul>
+              ) : openrouterMode ? (
+                <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
+                  <li>
+                    OpenRouter Images API：<span className="mono">POST {"{base}"}/images</span>，同步返回{" "}
+                    <span className="mono">data[].b64_json</span> 或 24 小时签名 URL
+                  </li>
+                  <li>
+                    聚合 60+ 图像模型，模型用 slug（如 <span className="mono">openai/gpt-image-2.6-sunburst</span>）；
+                    各模型支持的画幅 / 尺寸档 / 质量不同
+                  </li>
+                  <li>
+                    画幅 <span className="mono">aspect_ratio</span>、尺寸档 <span className="mono">size</span>（1K–4K）、
+                    <span className="mono">quality</span>、<span className="mono">output_format</span>、
+                    <span className="mono">background</span>
+                  </li>
+                  <li>
+                    编辑参考图走 <span className="mono">input_references</span>（最多 16 张），不支持 file_id
                   </li>
                 </ul>
               ) : geminiMode ? (

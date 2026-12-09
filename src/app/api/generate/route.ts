@@ -6,9 +6,10 @@ import { completeRun, createRun, updateRunRequest } from "@/lib/db";
 import { ENV } from "@/lib/env";
 import { runGeminiTask } from "@/lib/gemini-api";
 import { runGrokTask } from "@/lib/grok-api";
+import { runOpenRouterTask } from "@/lib/openrouter-api";
 import { runImagesTask } from "@/lib/images-api";
 import { errorPayload, parseOpenAIError, providerFetch } from "@/lib/openai";
-import { buildGenerateRequest, buildGeminiRequest, buildGrokRequest, buildImagesRequest, type GeneratePayload } from "@/lib/requests";
+import { buildGenerateRequest, buildGeminiRequest, buildGrokRequest, buildImagesRequest, buildOpenRouterRequest, type GeneratePayload } from "@/lib/requests";
 import { providerDescriptor, selectProvider, type ImageProvider } from "@/lib/providers";
 import { saveBase64Image, sanitizeForStorage } from "@/lib/storage";
 import { findImageCall, outputText } from "@/lib/response";
@@ -56,12 +57,17 @@ export async function POST(req: NextRequest) {
   const imagesMode = provider.mode === "images";
   const geminiMode = provider.mode === "gemini";
   const grokMode = provider.mode === "grok";
-  // Images / Gemini / Grok 供应商都不需要 Responses 的主模型；请求里只有图像模型
-  if (!imagesMode && !geminiMode && !grokMode && !model) return fail(400, "缺少主模型（mainline model）");
-  if ((imagesMode || geminiMode || grokMode) && images.some((img) => img?.kind === "file")) {
-    return fail(400, `${geminiMode ? "Gemini" : grokMode ? "Grok" : "Images 兼容"}供应商不支持 file_id 参考图：请改用图片 URL 或上传本地文件`);
+  const openrouterMode = provider.mode === "openrouter";
+  // Images / Gemini / Grok / OpenRouter 供应商都不需要 Responses 的主模型；请求里只有图像模型
+  if (!imagesMode && !geminiMode && !grokMode && !openrouterMode && !model) {
+    return fail(400, "缺少主模型（mainline model）");
+  }
+  if ((imagesMode || geminiMode || grokMode || openrouterMode) && images.some((img) => img?.kind === "file")) {
+    const name = geminiMode ? "Gemini" : grokMode ? "Grok" : openrouterMode ? "OpenRouter" : "Images 兼容";
+    return fail(400, `${name} 供应商不支持 file_id 参考图：请改用图片 URL 或上传本地文件`);
   }
   if (grokMode && images.length > 5) return fail(400, "Grok 图像编辑最多支持 5 张参考图");
+  if (openrouterMode && images.length > 16) return fail(400, "OpenRouter 最多支持 16 张参考图");
 
   const runId = crypto.randomUUID();
   const generatePayload: GeneratePayload = {
@@ -78,7 +84,9 @@ export async function POST(req: NextRequest) {
         ? buildGeminiRequest(generatePayload)
         : grokMode
           ? buildGrokRequest(generatePayload)
-          : buildGenerateRequest({ ...generatePayload, stream: true });
+          : openrouterMode
+            ? buildOpenRouterRequest(generatePayload)
+            : buildGenerateRequest({ ...generatePayload, stream: true });
   } catch (err) {
     return fail(400, err instanceof Error ? err.message : "请求参数不合法");
   }
@@ -87,7 +95,7 @@ export async function POST(req: NextRequest) {
     id: runId,
     kind: "generate",
     // Images / Gemini / Grok 模式没有主模型，用图像模型填充历史记录的 model 字段
-    model: imagesMode || geminiMode || grokMode ? params.imageModel : model,
+    model: imagesMode || geminiMode || grokMode || openrouterMode ? params.imageModel : model,
     imageModel: params.imageModel,
     prompt,
     request: {},
@@ -106,10 +114,77 @@ export async function POST(req: NextRequest) {
       ...(storedRequest as Record<string, unknown>),
       _provider: provider.id,
       // Gemini / Grok 的模型可能不在请求体里（或需要特殊还原），历史/复现单独记一份
-      ...(geminiMode || grokMode ? { _model: params.imageModel } : {}),
+      ...(geminiMode || grokMode || openrouterMode ? { _model: params.imageModel } : {}),
     };
   }
   updateRunRequest(runId, storedRequest);
+
+  // OpenRouter 模式：统一 Images API（POST /images），b64_json 或 24h 签名 URL；服务端落盘
+  if (openrouterMode) {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (payload: unknown) => {
+          try {
+            controller.enqueue(sseEvent(payload));
+          } catch {
+            /* client gone */
+          }
+        };
+        send({ type: "start", runId });
+        try {
+          const outcome = await runOpenRouterTask({
+            runId,
+            payload: generatePayload,
+            provider,
+            signal: req.signal,
+          });
+          completeRun(runId, { status: "ok", response: outcome.response, usage: null, requestId: null });
+          send({
+            type: "done",
+            runId,
+            provider: providerDescriptor(provider),
+            openrouter: {
+              model: params.imageModel,
+              aspectRatio: outcome.aspectRatio,
+              size: outcome.size,
+              quality: outcome.quality,
+              costUsd: outcome.costUsd,
+            },
+            text: "",
+            asset: outcome.assets[0] ?? null,
+            remoteUrl: outcome.urls[0] ?? null,
+            revisedPrompt: null,
+            size: `${outcome.aspectRatio} · ${outcome.size}`,
+            quality: outcome.quality,
+            usage: null,
+            status: "completed",
+          });
+        } catch (err) {
+          const aborted = (err as Error)?.name === "AbortError";
+          const p = aborted
+            ? { message: "客户端已取消", code: "client_aborted", type: "client_error", requestId: null, moderation: null, status: 499 }
+            : errorPayload(err);
+          completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type } });
+          if (!aborted) send({ type: "error", error: p });
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      },
+    });
+  }
 
   // Grok（xAI）模式：同步 Images API，b64_json 返回；服务端落盘
   if (grokMode) {

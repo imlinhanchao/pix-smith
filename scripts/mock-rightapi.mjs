@@ -16,6 +16,8 @@
  *   GET  /xai/v1/models                               Grok（xAI）模型目录（Bearer test-key-xai）
  *   POST /xai/v1/images/generations                    Grok 文生图：同步返回 { data:[{ b64_json }], usage.cost_in_usd_ticks }
  *   POST /xai/v1/images/edits                          Grok 编辑：单图 image / 多图 images（最多 5 张），返回同形状
+ *   GET  /openrouter/v1/images/models                 OpenRouter 聚合模型目录（Bearer test-key-openrouter）
+ *   POST /openrouter/v1/images                        OpenRouter 生成：同步 { created, data:[{ b64_json }], usage.cost }
  *
  * 密钥（多供应商测试用）：
  *   test-key                  → Images 端点可用；/v1/models 返回「主模型 + 图像模型」
@@ -23,12 +25,15 @@
  *   含 "responses"（如 test-key-responses）→ /v1/models 返回主模型 + 图像模型
  *   test-key-gemini           → /v1beta/models 与 Gemini generateContent / 轮询可用
  *   test-key-xai              → /xai/v1/models 与 Grok 文生图 / 编辑可用
+ *   test-key-openrouter       → /openrouter/v1/images/models 与 /openrouter/v1/images 可用
  *   其它 key                  → /v1/models 401（用来模拟某个供应商离线）
  *
  * prompt 关键词（Images 端点）：FAIL_AT_SUBMIT（提交即 failed）、FAIL_AT_POLL（轮询 failed）、HANG（一直 in_progress）
  * prompt 关键词（Responses 端点）：FAIL（返回 500 JSON）
  * prompt 关键词（Gemini generateContent）：FAIL（返回 500 mock gemini failure）
  * prompt 关键词（Grok Images 端点）：FAIL（返回 500 mock xai failure）
+ * prompt 关键词（OpenRouter 端点）：FAIL（返回 500 mock openrouter failure）
+ * OpenRouter 探测失败开关：state.openrouterProbeFailOnce=true 让下一次 GET images/models 返回 500（探测回退用例）
  */
 import http from "node:http";
 import { pathToFileURL } from "node:url";
@@ -38,6 +43,7 @@ export const MOCK_IMAGES_KEY = "test-key-images";
 export const MOCK_RESPONSES_KEY = "test-key-responses";
 export const MOCK_GEMINI_KEY = "test-key-gemini";
 export const MOCK_XAI_KEY = "test-key-xai";
+export const MOCK_OPENROUTER_KEY = "test-key-openrouter";
 export const PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -85,6 +91,16 @@ const XAI_MODEL_IDS = [
   "grok-imagine-image",
   "grok-imagine-video-1.5",
   "grok-4.7",
+];
+
+/** GET /openrouter/v1/images/models 返回的聚合目录：大多数是图像模型，最后一个无关模型用于验证过滤 */
+const OPENROUTER_MODEL_IDS = [
+  "openai/gpt-image-2.6-sunburst",
+  "bytedance-seed/seedream-4.5",
+  "black-forest-labs/flux-3-1-image",
+  "ideogram/ideogram-v4.6",
+  "qwen/qwen-image-3",
+  "some-video-model",
 ];
 
 /** 从 Authorization: Bearer xxx 里取出 key（没有就返回 null） */
@@ -155,7 +171,7 @@ function sendBytes(res, bytes, mime) {
 }
 
 export function startMockRightApi(port = 4110) {
-  const state = { seen: [], tasks: new Map(), taskSeq: 0 };
+  const state = { seen: [], tasks: new Map(), taskSeq: 0, openrouterProbeFailOnce: false };
   const origin = `http://127.0.0.1:${port}`;
 
   const server = http.createServer(async (req, res) => {
@@ -290,6 +306,41 @@ export function startMockRightApi(port = 4110) {
       return sendJson(res, 200, {
         data: [{ b64_json: PNG_BYTES.toString("base64"), mime_type: "image/png" }],
         usage: { cost_in_usd_ticks: isEdit ? 700_000_000 : 400_000_000 },
+      });
+    }
+
+    // OpenRouter（聚合）图像 API：Bearer test-key-openrouter；同步返回 b64_json/url
+    if (req.method === "GET" && url.pathname === "/openrouter/v1/images/models") {
+      if (bearerKey(req) !== MOCK_OPENROUTER_KEY) {
+        return sendJson(res, 401, { error: { message: "invalid api key", code: "auth_error" } });
+      }
+      // 探测失败用例：让下一次（或 N 次）探测返回 500，验证服务端回退到配置的模型列表
+      if (state.openrouterProbeFailOnce) {
+        state.openrouterProbeFailOnce = false;
+        return sendJson(res, 500, { error: { message: "mock openrouter probe failure", code: "mock_failure" } });
+      }
+      return sendJson(res, 200, { data: OPENROUTER_MODEL_IDS.map((id) => ({ id })) });
+    }
+
+    if (req.method === "POST" && url.pathname === "/openrouter/v1/images") {
+      if (bearerKey(req) !== MOCK_OPENROUTER_KEY) {
+        return sendJson(res, 401, { error: { message: "invalid api key", code: "auth_error" } });
+      }
+      const prompt = String(body?.prompt ?? "");
+      if (!body?.model || !prompt) {
+        return sendJson(res, 400, { error: { message: "mock openrouter: missing model/prompt", code: "missing_param" } });
+      }
+      const references = Array.isArray(body?.input_references) ? body.input_references : null;
+      if (references && references.length > 16) {
+        return sendJson(res, 400, { error: { message: "mock openrouter: too many references (max 16)", code: "too_many_references" } });
+      }
+      if (prompt.includes("FAIL")) {
+        return sendJson(res, 500, { error: { message: "mock openrouter failure", code: "mock_failure" } });
+      }
+      return sendJson(res, 200, {
+        created: 1765000000,
+        data: [{ b64_json: PNG_BYTES.toString("base64"), media_type: "image/png" }],
+        usage: { cost: 0.04, completion_tokens: 4175, prompt_tokens: 0, total_tokens: 4175 },
       });
     }
 

@@ -10,6 +10,9 @@ import {
   toGrokCurl,
   toGrokPython,
   toGrokTypeScript,
+  toOpenRouterCurl,
+  toOpenRouterPython,
+  toOpenRouterTypeScript,
   toImagesPython,
   toImagesTypeScript,
   toPython,
@@ -18,7 +21,7 @@ import {
 import { CopyButton } from "./ErrorPanel";
 
 type Lang = "curl" | "ts" | "py" | "json";
-export type CodeKind = "generate" | "analyze" | "images" | "gemini" | "grok";
+export type CodeKind = "generate" | "analyze" | "images" | "gemini" | "grok" | "openrouter";
 
 /** Gemini 内联参考图是裸 base64，预览里换成占位，避免生成超大文本（真实请求仍由服务端发出） */
 function compactGeminiInline(value: unknown): unknown {
@@ -46,7 +49,7 @@ export default function CodeTabs({
 }: {
   body: unknown;
   kind: CodeKind;
-  /** 接口的完整端点（images / gemini / grok 模式用）：base + path */
+  /** 接口的完整端点（images / gemini / grok / openrouter 模式用）：base + path */
   endpoint?: { base: string; path: string };
   /** Gemini 模式下的模型 id；不传则从 endpoint.path 里解析 */
   model?: string;
@@ -61,6 +64,8 @@ export default function CodeTabs({
     model ?? /\/v1beta\/models\/([^/:]+):generateContent/.exec(geminiPath)?.[1] ?? "gemini-nano-banana-3";
   const grokBase = endpoint?.base ?? "https://api.x.ai/v1";
   const grokPath = endpoint?.path ?? "/images/generations";
+  const openrouterBase = endpoint?.base ?? "https://openrouter.ai/api/v1";
+  const openrouterPath = endpoint?.path ?? "/images";
   const viewBody = kind === "gemini" ? compactGeminiInline(body) : body;
 
   const snippet =
@@ -69,23 +74,29 @@ export default function CodeTabs({
         ? toGeminiCurl(viewBody, geminiBase, geminiModel)
         : kind === "grok"
           ? toGrokCurl(viewBody, grokBase, grokPath)
-          : toCurl(viewBody, url)
+          : kind === "openrouter"
+            ? toOpenRouterCurl(viewBody, openrouterBase, openrouterPath)
+            : toCurl(viewBody, url)
       : lang === "ts"
         ? kind === "gemini"
           ? toGeminiTypeScript(viewBody, geminiBase, geminiModel)
           : kind === "grok"
             ? toGrokTypeScript(viewBody, grokBase, grokPath)
-            : kind === "images"
-              ? toImagesTypeScript(viewBody, imagesBase, imagesPath)
-              : toTypeScript(viewBody, kind)
+            : kind === "openrouter"
+              ? toOpenRouterTypeScript(viewBody, openrouterBase, openrouterPath)
+              : kind === "images"
+                ? toImagesTypeScript(viewBody, imagesBase, imagesPath)
+                : toTypeScript(viewBody, kind)
         : lang === "py"
           ? kind === "gemini"
             ? toGeminiPython(viewBody, geminiBase, geminiModel)
             : kind === "grok"
               ? toGrokPython(viewBody, grokBase, grokPath)
-              : kind === "images"
-                ? toImagesPython(viewBody, imagesBase, imagesPath)
-                : toPython(viewBody, kind)
+              : kind === "openrouter"
+                ? toOpenRouterPython(viewBody, openrouterBase, openrouterPath)
+                : kind === "images"
+                  ? toImagesPython(viewBody, imagesBase, imagesPath)
+                  : toPython(viewBody, kind)
           : JSON.stringify(viewBody, null, 2);
 
   return (
@@ -120,6 +131,12 @@ export default function CodeTabs({
           <>
             xAI Images API 是同步调用，直接返回 <span className="mono">data[].b64_json</span>（图片 URL 为 30 天临时地址）；
             结果由服务端解码后落盘。鉴权用 <span className="mono">Bearer $XAI_API_KEY</span>，图片 base64 在示例里被压缩成{" "}
+            <span className="mono">&lt;BASE64&gt;</span> 占位。
+          </>
+        ) : kind === "openrouter" ? (
+          <>
+            OpenRouter Images API 是同步调用，返回 <span className="mono">data[].b64_json</span> 或 24 小时签名 URL；
+            结果图片由服务端解码后落盘。鉴权用 <span className="mono">Bearer $OPENROUTER_API_KEY</span>，图片 base64 在示例里被压缩成{" "}
             <span className="mono">&lt;BASE64&gt;</span> 占位。
           </>
         ) : kind === "images" ? (

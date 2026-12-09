@@ -223,15 +223,24 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 
 ### 9.5 多供应商（SQLite + 管理界面）
 
-实现见 `src/lib/providers.ts`、`src/lib/db.ts`（`providers` / `app_meta` 表）。供应商 = `{ id, label, mode, base, api_key, models, sort_order, enabled }`，`mode` 决定走 Responses（`/responses`，base64 结果、过程图、透明背景）还是 Images 兼容（`/images/generations|edits` + `async` 任务轮询，URL 结果）。
+实现见 `src/lib/providers.ts`、`src/lib/capabilities.ts`、`src/lib/db.ts`（`providers` / `app_meta` 表）。供应商 = `{ id, label, mode, base, api_key, models, sort_order, enabled }`，`mode` 决定走哪条协议（下表）。五个模式的细节分别在 §9（images）、§10（gemini）、§11（grok）、§12（openrouter），`responses` 即 §1–§2。
+
+| mode | 端点 | 结果形态 | 探测路径 |
+| --- | --- | --- | --- |
+| `responses` | `/responses` | SSE + base64 | `GET /models` |
+| `images` | `/images/generations`、`/images/edits` + `/tasks/{id}` 轮询 | URL（服务端下载落盘） | `GET /models` |
+| `gemini` | `generateContent`（Google 官方同步 / 中转 async + 任务） | 内联 base64 / URL | `GET /v1beta/models` |
+| `grok` | `/images/generations`、`/images/edits`（JSON） | `b64_json` | `GET /models` |
+| `openrouter` | `POST /images`（统一端点） | `b64_json` / 24h 签名 URL | `GET /images/models` |
 
 - **存储**：供应商与 API Key 存 `data/app.db` 的 `providers` 表（明文，仅服务端读取；接口只返回 `keyMasked`，如 `sk-c…abcd`）。管理接口 `GET/POST /api/providers`、`PATCH/DELETE /api/providers/:id`、`POST /api/providers/:id/test`、`PUT /api/providers/order`；页面 `/providers`。
-- **首次导入**：`providers` 表为空时，把 `.env` 里的供应商一次性导入（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 追加），并在 `app_meta.providers_seeded` 记标记；之后不再读 `.env` 的供应商配置，改配置走页面/接口。
-- **在线探测**：`GET {base}/models`，3.5s 超时、60s 缓存；2xx 在线并缓存模型 id；400/404/405 视为在线但无模型目录（用内置兜底列表）；401/403/网络错误视为离线。供应商 key/base 变更后缓存指纹自动失效。
+- **首次导入**：`providers` 表为空时，把 `.env` 里的供应商一次性导入（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 追加；`GEMINI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` 作为对应模式的 key 兜底），并在 `app_meta.providers_seeded` 记标记；之后不再读 `.env` 的供应商配置，改配置走页面/接口。
+- **在线探测**：3.5s 超时、60s 缓存，路径按 mode 不同（上表）；2xx 在线并缓存模型 id；400/404/405 视为在线但无模型目录（用内置兜底列表）；401/403/网络错误视为离线。供应商 key/base 变更后缓存指纹自动失效。
 - **选择规则**：显式 `provider` 只做存在性/启用/模式校验后直接使用（离线也尝试，返回真实上游错误；已禁用返回 `provider_disabled`）；未指定时按 `sort_order` 取第一个启用且在线供应商，全部离线返回 `no_online_provider` 并附每个供应商的离线原因。
-- **能力差异**：透明背景、mask、过程图、SVG 只有 `responses` 模式供应商支持；依赖透明背景的表情包工坊会先自动挑一个在线的 Responses 供应商，没有则明确报错。
-- **API**：`GET /api/models` 新增 `providers`（含 `online`、`models`、`mainlineModels`、`supports`）、`order`、`defaultProviderId`、`onlineResponsesProviderId`；`POST /api/generate` 新增可选 `provider`，SSE `done` 与历史响应带供应商信息，历史请求 JSON 里的 `_provider` 用于回放。
-- **MCP**：`generate_image` 新增 `provider` 参数；`list_models` 返回供应商列表与自动选择结果（不回传 API Key）。
+- **能力矩阵**（`capabilities.ts`，Web 与 API 共用）：`generate` 全部支持；`analyze` 仅 `responses`；`transparent` 仅 `responses` / `gemini`（`supports.transparentBackground`）；`animatedStickers` 仅 `responses`。Web 侧不支持就置灰菜单与页面，API 侧对应参数会返回 `provider_mode_mismatch` / `provider_unsupported`。
+- **API**：`GET /api/models` 返回 `providers`（含 `online`、`models`、`mainlineModels`、`supports`、`geminiFlavor`）、`order`、`defaultProviderId`、`onlineResponsesProviderId`、`onlineTransparentProviderId`；`POST /api/generate`、`POST /api/analyze`、`POST /api/stickers`、`POST /api/stickers/skill` 均支持可选 `provider`。SSE `done` 按协议带 `provider` 与协议特有字段（`gemini` / `grok` / `openrouter`），历史请求 JSON 里的 `_provider`、`_model` 用于回放。
+- **Web**：右上角 header 的全局供应商下拉（`ProviderSwitcher` + `StudioProviderProvider`）对生成/分析/表情包页同时生效，选中项存 localStorage；各页模型与参数随协议联动。
+- **MCP**：`generate_image` 支持 `provider`、`aspect_ratio`、`image_size`（按协议映射）、`quality`；`list_models` 返回供应商列表与自动选择结果（不回传 API Key）。
 
 
 ## 10. Gemini 图像供应商（Nano Banana）
@@ -305,3 +314,27 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 | 参考图编辑（`image:{url:dataURL}`） | 200，约 15.3s，b64_json；cost ticks `700000000`（$0.07） |
 
 本项目统一用 `response_format: "b64_json"`，避免临时 URL 的防盗链；若上游只回 URL，则服务端带浏览器 UA 下载后落盘。能力：无透明背景 / 过程图 / mask / GIF；不支持 OpenAI multipart 编辑，不支持我们的 file_id 参考图。
+
+
+## 12. OpenRouter 统一图像供应商
+
+来源：<https://openrouter.ai/docs/guides/overview/multimodal/image-generation>、<https://openrouter.ai/docs/api-reference/images/generate-an-image>（2026-12 核对）。本项目按官方文档 + mock E2E 实现；暂无真实 key，未做真机验证。
+
+### 12.1 接口
+
+| 用途 | 请求 | 说明 |
+| --- | --- | --- |
+| 模型目录 | `GET {base}/images/models` | base 含 `/v1`，官方 `https://openrouter.ai/api/v1`；返回 `{data:[{id, supported_parameters, pricing}]}` |
+| 生成/编辑 | `POST {base}/images` | 同一个端点；参考图放 `input_references: [{type:"image_url", image_url:{url}}]`，最多 16 张 |
+
+统一参数：`model`、`prompt`、`n`、`response_format`（`url`/`b64_json`）、`aspect_ratio`、`size`（档位如 `2K` 或像素）、`quality`（auto/low/medium/high/xhigh/max）、`output_format`（png/jpeg/webp/svg/gif）、`background`（auto/transparent/opaque）、`input_references`、`stream`、`provider`（路由）等，具体支持情况以每个模型的 `supported_parameters` 为准。
+
+响应：`{ created, data:[{ b64_json? | url?, media_type? }], usage:{ cost?, ... } }`；`response_format` 省略或 `b64_json` 返回内联 base64，`url` 返回 24 小时签名地址。计费按模型，可能是按张、按像素或按 token。
+
+### 12.2 本项目实现
+
+- 协议 `mode="openrouter"`：`generationsPath` 与 `editsPath` 都是 `/images`，同步返回，`b64_json` 优先、url 回退下载。
+- 模型列表：配置了 models 就只用配置列表，否则取 `/images/models` 探测结果（最多 80 个）；都没有则用内置 slop 回退（gpt-image-2.6-sunburst / seedream-4.5 / flux-3-1-image / ideogram-v4.6 / recraft-v4.1 / qwen-image-3）。
+- 能力：保守按 `transparentBackground=false`、`fileIdRefs=false` 处理（透明是否生效取决于所选模型），因此表情包/视觉分析在 OpenRouter 下置灰。
+- 成本：从 `usage.cost` 读取，写入 done.openrouter.costUsd 与历史 response；没有 token usage 概念，用量面板显示「响应未返回 usage」。
+- 无真实 key，E2E 使用 mock（`scripts/test-openrouter.mjs`）；注册 OpenRouter、充值后即可在 `/providers` 添加真实供应商。

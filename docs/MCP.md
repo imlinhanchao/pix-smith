@@ -32,7 +32,17 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 
 ## 2. 工具一览
 
-> 服务端可配置多个生图供应商（存在 SQLite，`/providers` 页面管理，见 README「多供应商管理」），协议包括 OpenAI Responses、OpenAI Images 兼容、Gemini（Nano Banana）、Grok（xAI）。`generate_image` 传 `provider` 指定供应商，不传则自动选配置顺序里第一个在线的；Images 兼容供应商走 `/images/generations`、`/images/edits` 异步任务（提交 → 轮询 → 下载 URL），其 `model` 字段被忽略、`reference_images` 不支持 `file_id`，返回元数据含 `taskId` 与临时 `remoteUrl`（图片仍落盘为本地资产）。`generate_sticker_pack` 会自动选一个在线的 Responses 供应商（Images 兼容供应商不支持透明背景），没有则报错。视觉分析不受影响。
+> 服务端可配置多个生图供应商（存在 SQLite，`/providers` 页面管理，见 README「多供应商管理」），协议包括 **OpenAI Responses、OpenAI Images 兼容、Gemini（Nano Banana）、Grok（xAI）、OpenRouter（聚合）**。`generate_image` 传 `provider` 指定供应商，不传则自动选配置顺序里第一个在线的。各协议的差异：
+>
+> | 协议 | 端点与形态 | `model` 语义 | 参考图 | 返回元数据 |
+> | --- | --- | --- | --- | --- |
+> | `responses` | `POST /responses`，SSE 过程图 | 主模型（`image_model` 是 `tools[].model`） | 最多 16 张，支持 `file_id` | `revisedPrompt`、`usage`、`requestId` |
+> | `images` | `/images/generations` `|` `/images/edits` 异步任务 + 轮询 | 图像模型直接作 `model` | 不支持 `file_id` | `taskId`、`remoteUrl`，`usage: null` |
+> | `gemini` | `generateContent`（Google 同步 inlineData / 中转 async + URL） | 传 `image_model`（如 `gemini-nano-banana-3`） | `inline_data`，最多 16 张，不支持 `file_id` | `gemini:{aspectRatio,imageSize}` |
+> | `grok` | `POST /images/generations` `|` `/images/edits`，同步 `b64_json` | 传 `image_model`（如 `grok-imagine-image-2.0`） | 最多 5 张，不支持 `file_id` | `grok:{aspectRatio,resolution,quality,costUsd}` |
+> | `openrouter` | `POST /images`，同步 `b64_json` / 24h 签名 URL | 传 `image_model`（slug，如 `bytedance-seed/seedream-4.5`） | `input_references`，最多 16 张，不支持 `file_id` | `openrouter:{model,aspectRatio,size,quality,costUsd}` |
+>
+> `generate_sticker_pack` 会自动选一个**支持透明背景**的供应商（`responses` 或 `gemini`）；动态 GIF 与 MemeSticker 技能仍需要 `responses`。视觉分析固定走 `responses`（`analyze_image` 未提供 `provider`，使用 `.env` 的 Responses 端点）。
 
 ### `generate_image` —— 生成 / 编辑图像
 
@@ -40,19 +50,19 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 | --- | --- | --- | --- |
 | `prompt` | string | 必填 | 画面描述；带参考图时描述要改什么 |
 | `provider` | string | 自动选择 | 生图供应商 id（见 `list_models.providers`）；不传则选第一个在线供应商 |
-| `aspect_ratio` | string | `1:1` | Gemini 供应商：宽高比（1:1、3:2、16:9、9:16…） |
-| `image_size` | enum | `2K` | Gemini 供应商：`1K/2K/4K/8K`（8K 仅部分模型）；Grok 供应商：`1K/1.5K/2K`（4K/8K 按 2K） |
-| `model` | string | `gpt-6.2-astra` | Responses 供应商的主模型（Images 兼容供应商忽略） |
-| `image_model` | string | `gpt-image-2.6-sunburst` | 真正画图的模型（Responses 下是 `tools[].model`，兼容模式下是 `model`） |
+| `aspect_ratio` | string | `1:1` | Gemini / Grok / OpenRouter：宽高比（Gemini 只支持 `1:1/2:3/3:2/3:4/4:3/4:5/5:4/9:16/16:9/21:9`；Grok/OpenRouter 枚举更宽，含 `auto`） |
+| `image_size` | enum | `2K` | Gemini：`1K/2K/4K/8K`（8K 仅部分模型）；Grok：`1K/1.5K/2K`（4K/8K 按 2K）；OpenRouter：尺寸档 `1K/1.5K/2K/2.5K/3.5K/4K` |
+| `model` | string | `gpt-6.2-astra` | Responses 供应商的主模型（其它协议忽略；可传图像模型名，会自动映射到 `image_model`） |
+| `image_model` | string | `gpt-image-2.6-sunburst` | 真正画图的模型：Responses 下是 `tools[].model`，Images/Grok 下是 `model`，Gemini/OpenRouter 下是模型 id/slug |
 | `size` | string | `1024x1024` | 预设或自定义 `宽x高`（需被 16 整除） |
-| `quality` | enum | `high` | `auto/low/medium/high/xhigh/max` |
+| `quality` | enum | `high` | `auto/low/medium/high/xhigh/max`；Grok 只接受 `auto/low/medium`，OpenRouter 原样透传 |
 | `background` | enum | `auto` | `auto/opaque/transparent` |
 | `output_format` | enum | `png` | `png/webp/jpeg` |
 | `moderation` | enum | `auto` | `auto/low` |
 | `action` | enum | 有参考图时 `edit`，否则 `auto` | `auto/generate/edit` |
-| `reference_images` | array | — | 最多 16 张，每张 `{url}` / `{data_url}` / `{file_id}`（Images 兼容模式不支持 `file_id`） |
+| `reference_images` | array | — | 最多 16 张（Grok 最多 5 张），每张 `{url}` / `{data_url}` / `{file_id}`；除 `responses` 外都不支持 `file_id` |
 
-返回 `content`：第一块是文本元数据（`runId`、`provider:{id,label,mode}`、`assetId`、`revisedPrompt`、`size`、`quality`、`usage`、`requestId`；Images 兼容供应商额外含 `taskId`、`remoteUrl`，`usage` 为 null），第二块是 `{type:"image"}` 图片本身（客户端可直接保存/展示）。
+返回 `content`：第一块是文本元数据（`runId`、`provider:{id,label,mode}`、`assetId`、`revisedPrompt`、`size`、`quality`、`usage`、`requestId`；Images 兼容供应商额外含 `taskId`、`remoteUrl`，`usage` 为 null；Gemini 含 `gemini:{aspectRatio,imageSize}`；Grok 含 `grok:{aspectRatio,resolution,quality,costUsd}`；OpenRouter 含 `openrouter:{model,aspectRatio,size,quality,costUsd}`），第二块是 `{type:"image"}` 图片本身（客户端可直接保存/展示）。
 
 ### `analyze_image` —— 视觉分析
 

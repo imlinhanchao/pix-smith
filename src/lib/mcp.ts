@@ -11,6 +11,7 @@ import {
   buildGenerateRequest,
   buildGeminiRequest,
   buildGrokRequest,
+  buildOpenRouterRequest,
   buildImagesRequest,
   type AnalyzePayload,
   type GeneratePayload,
@@ -25,6 +26,7 @@ import { saveBase64Image, sanitizeForStorage } from "./storage";
 import { absPath } from "./env";
 import { runGeminiTask } from "./gemini-api";
 import { runGrokTask } from "./grok-api";
+import { runOpenRouterTask } from "./openrouter-api";
 import { runImagesTask } from "./images-api";
 import { describeProviders, providerDescriptor, selectProvider, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
@@ -110,7 +112,7 @@ export const MCP_TOOLS: McpTool[] = [
     name: "generate_image",
     title: "生成 / 编辑图像",
     description:
-      "生成/编辑图片并返回图片本身（image content）。服务端可配置多个生图供应商（Responses API、Images 兼容中转、Gemini/Nano Banana 或 Grok/xAI）；传 provider 指定供应商，不传则自动选一个在线的。传 reference_images 时走编辑模式。返回 runId、实际供应商、模型改写后的提示词（Responses）、usage、aspectRatio/imageSize（Gemini）等元数据。",
+      "生成/编辑图片并返回图片本身（image content）。服务端可配置多个生图供应商（Responses API、Images 兼容中转、Gemini/Nano Banana、Grok/xAI 或 OpenRouter 聚合）；传 provider 指定供应商，不传则自动选一个在线的。传 reference_images 时走编辑模式。返回 runId、实际供应商、模型改写后的提示词（Responses）、usage、aspectRatio/imageSize（Gemini）等元数据。",
     inputSchema: {
       type: "object",
       properties: {
@@ -118,31 +120,33 @@ export const MCP_TOOLS: McpTool[] = [
         provider: {
           type: "string",
           description:
-            "生图供应商 id（见 list_models 的 providers）。不传则自动选择配置顺序里第一个在线的供应商；显式指定的离线供应商会直接尝试并返回真实错误",
+            "生图供应商 id（见 list_models 的 providers；按顺序/在线状态自动选择）。不传则自动选择配置顺序里第一个在线供应商；显式指定的离线供应商会直接尝试并返回真实错误；未知 id 返回 unknown_provider，已禁用返回 provider_disabled",
         },
         model: {
           type: "string",
           default: "gpt-6.2-astra",
-          description: "Responses 供应商的主模型（理解与改写）；Images 兼容供应商忽略此字段",
+          description:
+            "主模型，仅 responses 供应商使用（理解与改写提示词）。其它协议会忽略它；若这里直接传了图像模型（gpt-image-*/含 banana、image、imagine 或带 / 的 OpenRouter slug），会自动当作 image_model 使用",
         },
         image_model: {
           type: "string",
           default: "gpt-image-2.6-sunburst",
           description:
-            "真正画图的 GPT Image 模型（Responses 下是 tools[].model，Images 兼容供应商下是 model）。未传时：若 model 是 gpt-image-* 会直接采用它，否则用默认 gpt-image-2.6-sunburst",
+            "真正画图的模型。未传时按供应商协议取：responses=gpt-image-2.6-sunburst，images=该供应商 models[0]，gemini=models[0] 或 gemini-nano-banana-3，grok=models[0] 或 grok-imagine-image-2.0，openrouter=models[0] 或 bytedance-seed/seedream-4.5",
         },
         size: { type: "string", default: "1024x1024", description: '1024x1024 / 1024x1536 / 1536x1024 / auto，或自定义 "宽x高"（需被 16 整除）' },
         quality: { type: "string", enum: ["auto", "low", "medium", "high", "xhigh", "max"], default: "high" },
         background: { type: "string", enum: ["auto", "opaque", "transparent"], default: "auto" },
         aspect_ratio: {
           type: "string",
-          description: "Gemini 供应商专用：宽高比，如 1:1、3:2、2:3、16:9、9:16；默认 1:1",
+          description:
+            "gemini / grok / openrouter 供应商使用：宽高比，如 1:1、3:2、2:3、16:9、9:16（gemini 只支持 10 种标准比例；grok/openrouter 另支持 auto 与更宽的枚举）；默认 1:1",
         },
         image_size: {
           type: "string",
-          enum: ["1K", "1.5K", "2K", "4K", "8K"],
+          enum: ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
           description:
-            "Gemini 供应商：1K/2K/4K/8K（默认 2K）；Grok 供应商：1K/1.5K/2K（默认 1K，4K/8K 按 2K 处理）",
+            "Gemini：1K/2K/4K/8K（默认 2K）；Grok：1K/1.5K/2K（默认 1K，4K/8K 按 2K）；OpenRouter：尺寸档 1K/1.5K/2K/2.5K/3.5K/4K（默认 1K）",
         },
         output_format: { type: "string", enum: ["png", "webp", "jpeg"], default: "png" },
         moderation: { type: "string", enum: ["auto", "low"], default: "auto" },
@@ -214,7 +218,7 @@ export const MCP_TOOLS: McpTool[] = [
     name: "generate_sticker_pack",
     title: "生成表情包",
     description:
-      "一次生成一整包风格一致的透明背景表情包（贴纸）：给一个角色描述 + 风格 + 表情清单，先出角色基准图，再以它为参考逐张生成。支持静态 PNG 贴纸或动态 GIF 贴纸。会自动使用一个在线的 Responses 供应商（Images 兼容供应商不支持透明背景），没有可用供应商时返回错误。返回每张图片本身与 assetId。",
+      "一次生成一整包风格一致的透明背景表情包（贴纸）：给一个角色描述 + 风格 + 表情清单，先出角色基准图，再以它为参考逐张生成。支持静态 PNG 贴纸或动态 GIF 贴纸。供应商自动选择：静态贴纸用第一个在线的「支持透明背景」供应商（responses 或 gemini）；动态 GIF 与 skill=meme-sticker 只接受 responses 供应商。没有可用供应商时返回错误。返回每张图片本身与 assetId。",
     inputSchema: {
       type: "object",
       properties: {
@@ -318,6 +322,19 @@ function mapGrokQuality(quality: string | undefined): "auto" | "low" | "medium" 
   return "auto";
 }
 
+/** MCP 的 image_size → OpenRouter size tier */
+function mapOpenRouterSize(size: string | undefined): string {
+  const v = (size ?? "").toUpperCase();
+  if (v === "8K") return "4K";
+  return ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"].includes(v) ? v : "1K";
+}
+
+function mapOpenRouterQuality(quality: string | undefined): "auto" | "low" | "medium" | "high" | "xhigh" | "max" {
+  return quality === "low" || quality === "medium" || quality === "high" || quality === "xhigh" || quality === "max"
+    ? quality
+    : "auto";
+}
+
 async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
   const prompt = asString(args.prompt);
   if (!prompt) return { content: [text("缺少 prompt")], isError: true };
@@ -333,10 +350,12 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
 
   const geminiMode = provider.mode === "gemini";
   const grokMode = provider.mode === "grok";
+  const openrouterMode = provider.mode === "openrouter";
   const images = toImageRefs(args.reference_images);
   if (images.length > 16) return { content: [text("参考图最多 16 张")], isError: true };
-  if ((geminiMode || grokMode) && images.some((img) => img.kind === "file")) {
-    return { content: [text(`${geminiMode ? "Gemini" : "Grok"} 供应商不支持 file_id 参考图，请改用 url 或 data_url`)], isError: true };
+  if ((geminiMode || grokMode || openrouterMode) && images.some((img) => img.kind === "file")) {
+    const name = geminiMode ? "Gemini" : grokMode ? "Grok" : "OpenRouter";
+    return { content: [text(`${name} 供应商不支持 file_id 参考图，请改用 url 或 data_url`)], isError: true };
   }
   if (grokMode && images.length > 5) {
     return { content: [text("Grok 图像编辑最多支持 5 张参考图")], isError: true };
@@ -349,8 +368,10 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
   const modelLooksLikeImage = Boolean(requestedModel && /^(gpt-image|chatgpt-image)/i.test(requestedModel));
   const modelLooksLikeGeminiImage = Boolean(requestedModel && /(banana|image|imagen)/i.test(requestedModel));
   const modelLooksLikeGrokImage = Boolean(requestedModel && /imagine/i.test(requestedModel));
+  const modelLooksLikeOpenRouterSlug = Boolean(requestedModel && requestedModel.includes("/"));
   const defaultGeminiModel = provider.configuredModels[0] ?? "gemini-nano-banana-3";
   const defaultGrokModel = provider.configuredModels[0] ?? "grok-imagine-image-2.0";
+  const defaultOpenRouterModel = provider.configuredModels[0] ?? "bytedance-seed/seedream-4.5";
   const imageModel =
     explicitImageModel ??
     (imagesMode && modelLooksLikeImage
@@ -363,11 +384,17 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
           ? modelLooksLikeGrokImage
             ? requestedModel!
             : defaultGrokModel
-          : "gpt-image-2.6-sunburst");
+          : openrouterMode
+            ? modelLooksLikeOpenRouterSlug
+              ? requestedModel!
+              : defaultOpenRouterModel
+            : "gpt-image-2.6-sunburst");
   const qualityArg = asString(args.quality);
-  const qualityValue = grokMode
-    ? mapGrokQuality(qualityArg)
-    : ((qualityArg as "auto" | "low" | "medium" | "high" | "xhigh" | "max" | undefined) ?? "high");
+  const qualityValue = openrouterMode
+    ? mapOpenRouterQuality(qualityArg)
+    : grokMode
+      ? mapGrokQuality(qualityArg)
+      : ((qualityArg as "auto" | "low" | "medium" | "high" | "xhigh" | "max" | undefined) ?? "high");
   const payload: GeneratePayload = {
     model: requestedModel ?? "gpt-6.2-astra",
     prompt,
@@ -383,7 +410,7 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
       moderation: (asString(args.moderation) as "auto" | "low") ?? "auto",
       partialImages: 0,
       aspectRatio: asString(args.aspect_ratio),
-      imageSize: asString(args.image_size),
+      imageSize: openrouterMode ? mapOpenRouterSize(asString(args.image_size)) : asString(args.image_size),
       resolution: grokMode ? mapGrokResolution(asString(args.image_size)) : undefined,
     },
   };
@@ -396,7 +423,9 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
         ? buildGeminiRequest(payload)
         : grokMode
           ? buildGrokRequest(payload)
-          : buildGenerateRequest(payload);
+          : openrouterMode
+            ? buildOpenRouterRequest(payload)
+            : buildGenerateRequest(payload);
   } catch (err) {
     return { content: [text(err instanceof Error ? err.message : "请求参数不合法")], isError: true };
   }
@@ -420,7 +449,7 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
     storedRequest = {
       ...(storedRequest as Record<string, unknown>),
       _provider: provider.id,
-      ...(geminiMode || grokMode ? { _model: payload.params.imageModel } : {}),
+      ...(geminiMode || grokMode || openrouterMode ? { _model: payload.params.imageModel } : {}),
     };
   }
   updateRunRequest(runId, storedRequest);
@@ -441,6 +470,49 @@ async function runGenerate(args: Record<string, unknown>): Promise<ToolResult> {
         usage: outcome.usage,
         status: "completed",
         note: "Gemini 图片已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。",
+      };
+      const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
+      if (first) {
+        const asset = getAsset(first.id);
+        if (asset) {
+          try {
+            content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
+          } catch {
+            /* 单张读取失败不影响结果 */
+          }
+        }
+      }
+      return { content };
+    } catch (err) {
+      const p = errorPayload(err);
+      completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type }, requestId: p.requestId });
+      return {
+        content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type, requestId: p.requestId, runId }, null, 2))],
+        isError: true,
+      };
+    }
+  }
+
+  if (openrouterMode) {
+    try {
+      const outcome = await runOpenRouterTask({ runId, payload, provider });
+      completeRun(runId, { status: "ok", response: outcome.response, usage: null, requestId: null });
+      const first = outcome.assets[0] ?? null;
+      const meta = {
+        runId,
+        provider: providerDescriptor(provider),
+        assetId: first?.id ?? null,
+        mimeType: first?.mime ?? null,
+        remoteUrl: outcome.urls[0] ?? null,
+        openrouter: {
+          model: payload.params.imageModel,
+          aspectRatio: outcome.aspectRatio,
+          size: outcome.size,
+          quality: outcome.quality,
+          costUsd: outcome.costUsd,
+        },
+        status: "completed",
+        note: "OpenRouter 图片已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。",
       };
       const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
       if (first) {

@@ -1,25 +1,29 @@
 # FOUNDATION —— 页面开发的接口约定与设计规范
 
 > 任何页面开发前先读完本文。所有路径以项目根 `/home/hancel/project/open-ai-image` 为准。
+>
+> 本文最初是多 agent 并行开发时的任务书（所以 §1 里保留「Lead / A / B」这类分工标注）；**§3 接口契约已按现状持续更新**，新页面/新功能以本节为准。多供应商相关的协议细节见 [api-notes.md](api-notes.md) §9.5 与 §10–§12。
 
 ## 0. 运行方式
 
 - 技术栈：Next.js 15 App Router + TypeScript + `node:sqlite`，单进程。
 - 端口 3100，`npm run dev` 启动；**只有 Lead 会启动 dev server / 跑 build**。
 - 你只运行 `npx tsc --noEmit` 做类型检查。不要 `next build`、不要起服务、不要 `npm install`。
-- 环境变量在 `.env`（已被 gitignore）：`OPENAI_API_KEY` / `AUTH_USERNAME=admin` / `AUTH_PASSWORD`。
+- 环境变量在 `.env`（已被 gitignore，**以 `.env` 为主**，`PIXSMITH_ENV_OVERRIDE=1` 才让进程环境变量优先）：`OPENAI_API_KEY` / `AUTH_USERNAME=admin` / `AUTH_PASSWORD`；可选的供应商种子 `IMAGE_API_*` / `IMAGE_PROVIDERS` / `IMAGE_PROVIDER_<ID>_*` / `GEMINI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY`。
+- 生图供应商与 API Key 存 SQLite（`data/app.db` 的 `providers` 表），由 `/providers` 页面或 `/api/providers` 维护；页面通过右上角全局下拉选择供应商。
 - 登录：`/login`，会话是 httpOnly cookie。所有 `(studio)` 组下的页面默认已受保护。
 
 ## 1. 目录与文件归属
 
 ```
-src/app/(studio)/layout.tsx        Lead       侧边栏外壳（已存在）
-src/app/(studio)/generate/         Lead       生成/编辑页
+src/app/(studio)/layout.tsx        Lead       侧边栏 + 右上角供应商切换外壳
+src/app/(studio)/providers/        Lead       供应商管理页（SQLite CRUD / 排序 / 连通性测试）
+src/app/(studio)/generate/         Lead       生成/编辑页（五种协议参数联动）
 src/app/(studio)/analyze/          你(A)      视觉分析页 ← task A
 src/app/(studio)/calculator/       你(B)      Token/费用估算页 ← task B
 src/app/(studio)/history/          你(B)      历史记录页 ← task B
-src/components/                    Lead       共享组件（不要动）
-src/lib/                           Lead       共享库（只读引用，不要修改）
+src/components/                    Lead       共享组件（provider-context / ProviderSwitcher / Sidebar）
+src/lib/                           Lead       共享库（providers / capabilities / env / *-api 等，只读引用）
 ```
 
 **不要修改** `src/lib/**`、`src/components/**`、`src/app/layout.tsx`、`src/app/(studio)/layout.tsx`、`globals.css`、`package.json`、`.env`。需要新样式时用内联 `style` 或页面内的 className 组合，不要改 globals.css。
@@ -52,6 +56,8 @@ src/lib/                           Lead       共享库（只读引用，不要�
 ## 3. 服务端接口（已实现，直接用）
 
 所有接口都需要登录 cookie。401 时前端应 `location.href = "/login?next=" + encodeURIComponent(location.pathname)`。
+
+**多供应商约定**：`/api/generate`、`/api/analyze`、`/api/stickers`、`/api/stickers/skill` 都接受可选 `provider`（供应商 id）；不传则服务端按排序自动选第一个在线供应商。当前供应商不支持该能力时返回 400（`provider_mode_mismatch` / `provider_unsupported`），未知/禁用返回 `unknown_provider` / `provider_disabled`。前端统一从 `useStudioProvider()`（`@/components/provider-context`）读 `providers` / `selected` / `selectedId`，用 `providerCapabilities(selected)`（`@/lib/capabilities`）判断功能是否可用；不可用时置灰页面并在顶部说明原因。
 错误响应统一为：
 
 ```json
@@ -65,6 +71,7 @@ src/lib/                           Lead       共享库（只读引用，不要�
 ```json
 {
   "model": "gpt-6.2-astra",
+  "provider": "openai",
   "prompt": "这张图片里有什么？",
   "detail": "auto",
   "images": [
@@ -76,6 +83,7 @@ src/lib/                           Lead       共享库（只读引用，不要�
 ```
 
 - `detail`: `"auto" | "low" | "high" | "original"`。
+- `provider` 可选，只接受 `responses` 协议的供应商（视觉分析走 Responses API）；不传用 `.env` 的默认 Responses 端点。
 - `width`/`height` 可选，用于本地预估视觉 token；能拿到就传（`<img>` 的 `naturalWidth/Height`）。
 - 一次 1–4 张图。
 - 200 响应：
@@ -89,11 +97,38 @@ src/lib/                           Lead       共享库（只读引用，不要�
 
 `multipart/form-data`，字段名 `file`。返回 `{ "id": "file-xxx", "filename": "...", "bytes": 12345, "status": "processed", "requestId": "..." }`。
 
-### GET `/api/models` —— 模型目录（A、B 用）
+### GET `/api/models` —— 模型目录 + 供应商（A、B 用）
 
 ```json
-{ "mainline": ["gpt-6.2-astra", "..."], "image": ["gpt-image-2.6-sunburst", "..."], "all": [], "source": "api", "fetchedAt": "ISO" }
+{
+  "mainline": ["gpt-6.2-astra"], "image": ["gpt-image-2.6-sunburst"], "all": [], "source": "api", "fetchedAt": "ISO",
+  "providers": [{ "id": "default", "label": "RightCode", "mode": "images", "base": "https://api.site/v1",
+                  "online": true, "latencyMs": 948, "detail": null,
+                  "models": ["gpt-image-2.6-sunburst"], "mainlineModels": [], "geminiFlavor": null,
+                  "generationsPath": "/images/generations", "editsPath": "/images/edits", "asyncTasks": true,
+                  "supports": { "partialImages": false, "transparentBackground": false, "fileIdRefs": false, "mask": false, "svg": false } }],
+  "order": ["default", "openai"],
+  "defaultProviderId": "default",
+  "onlineResponsesProviderId": "openai",
+  "onlineTransparentProviderId": "openai"
+}
 ```
+
+`mode` 取值 `responses | images | gemini | grok | openrouter`。`GET /api/models?force=1` 跳过 60 秒探测缓存。
+
+### POST `/api/generate` —— 生成 / 编辑（SSE）
+
+请求：`{ provider?, model?, prompt, images: [{kind:"data"|"url"|"file", ...}], params: { imageModel, action, size, quality, background, outputFormat, outputCompression, moderation, partialImages, aspectRatio?, imageSize?, resolution? }, stream: true }`。
+响应是 SSE：`start`（`runId`）→ 过程图/进度（仅 Responses 与部分中转）→ `done`（`asset`、`usage`、`provider`、按协议附 `gemini` / `grok` / `openrouter` 字段）或 `error`。
+`params` 里各协议只取自己用得到的字段：`responses` 用 `size/quality/background/partialImages`；`images` 用 `imageModel/size/quality/outputFormat`；`gemini` 用 `aspectRatio/imageSize/background`；`grok` 用 `aspectRatio/resolution/quality`；`openrouter` 用 `aspectRatio/imageSize(size 档)/quality/outputFormat/background`。
+
+### POST `/api/stickers`、`/api/stickers/skill` —— 表情包（SSE）
+
+请求同上（`character`、`styleId`、`expressions`、`mode` 等）+ 可选 `provider`。`/api/stickers` 需要支持透明背景的供应商（`responses` / `gemini`），`mode:"animated"` 与 `/api/stickers/skill` 只接受 `responses`。
+
+### 供应商管理接口（`/providers` 页用）
+
+`GET/POST /api/providers`、`PATCH/DELETE /api/providers/:id`、`POST /api/providers/:id/test`、`PUT /api/providers/order`；Key 只返回 `keyMasked`，更新时留空表示不覆盖。
 
 ### GET `/api/runs` —— 历史列表（B 用）
 
@@ -139,15 +174,20 @@ import { estimateVision, MODEL_RULES, ruleOptions, findRule } from "@/lib/vision
 import { DEFAULT_IMAGE_PRICES, DEFAULT_VISION_PRICE_PER_M, imageGenCost, visionCost, usd, int } from "@/lib/pricing";
 
 // 请求体构造 + 代码片段（分析页要展示"等价代码"时用）
-import { buildAnalyzeRequest } from "@/lib/requests";
+import { buildAnalyzeRequest, buildGrokRequest, buildOpenRouterRequest } from "@/lib/requests";
 import { toCurl, toTypeScript, toPython } from "@/lib/codegen";
+
+// 供应商上下文与能力（页面判断功能是否可用）
+import { useStudioProvider } from "@/components/provider-context";
+import { providerCapabilities, unavailableReason } from "@/lib/capabilities";
 ```
 
 `estimateVision(model, width, height, detail)` 的 `steps` 已经是给用户看的中文中间步骤（像素限制、缩放开销、分片/图像块、系数、硬上限），直接渲染成列表即可。
 
 ## 5. 验收标准
 
-- `npx tsc --noEmit` 零错误。
+- `npx tsc --noEmit` 零错误；改到生成/供应商链路时跑对应 E2E（`npm run test:images|providers|providers-crud|gemini|grok|openrouter`，顺序跑，共用一个 mock 端口 4110）。
 - 页面能在中文、深色风格下完整走通：空状态 → 操作 → 结果 → 错误提示。
+- 新增/修改供应商协议时，必须同时覆盖：`/api/models` 探测、生成、MCP `generate_image`、`list_models`、能力 gating（置灰或 400）。
 - 不新增任何依赖；不修改共享文件；不使用 `any` 兜底（实在需要时写明确类型）。
 - 报告里说明：改了哪些文件、页面怎么用、遗留问题。

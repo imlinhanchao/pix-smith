@@ -165,6 +165,66 @@ export function buildGrokRequest(p: GeneratePayload): Record<string, unknown> {
   return body;
 }
 
+/** OpenRouter 统一图像 API：宽高比 */
+export const OPENROUTER_ASPECT_RATIOS = [
+  "auto",
+  "1:1",
+  "4:3",
+  "3:4",
+  "16:9",
+  "9:16",
+  "3:2",
+  "2:3",
+  "4:5",
+  "5:4",
+  "2:1",
+  "1:2",
+  "21:9",
+  "9:21",
+  "1:4",
+  "4:1",
+  "1:8",
+  "8:1",
+] as const;
+export const OPENROUTER_SIZE_TIERS = ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"] as const;
+export const OPENROUTER_QUALITIES = ["auto", "low", "medium", "high", "xhigh", "max"] as const;
+export const OPENROUTER_OUTPUT_FORMATS = ["png", "jpeg", "webp"] as const;
+export const DEFAULT_OPENROUTER_SIZE = "1K";
+
+/** 参考图转 URL 字符串（OpenRouter / Grok 共用） */
+export function refUrl(ref: ImageRef): string {
+  if (ref.kind === "data") return ref.dataUrl;
+  if (ref.kind === "url") return ref.url;
+  throw new Error("该供应商不支持 file_id 参考图，请改用图片 URL 或上传本地文件");
+}
+
+/**
+ * 构造 OpenRouter 统一图像 API 请求体（纯函数，前后端共用）。
+ * 文档：https://openrouter.ai/docs/guides/overview/multimodal/image-generation
+ */
+export function buildOpenRouterRequest(p: GeneratePayload): Record<string, unknown> {
+  const { params } = p;
+  const body: Record<string, unknown> = {
+    model: params.imageModel,
+    prompt: p.prompt,
+    n: 1,
+    response_format: "b64_json",
+    aspect_ratio: params.aspectRatio || "auto",
+    size: params.imageSize || DEFAULT_OPENROUTER_SIZE,
+  };
+  if (params.quality) body.quality = params.quality;
+  if (params.outputFormat) body.output_format = params.outputFormat;
+  if (params.background) body.background = params.background;
+  if (p.images.length > 0) {
+    if (p.images.length > 16) throw new Error("OpenRouter 最多支持 16 张参考图");
+    body.input_references = p.images.map((ref) => ({
+      type: "image_url",
+      image_url: { url: refUrl(ref) },
+    }));
+  }
+  return body;
+}
+
 /** Gemini 模型路径（相对 base；base 是主机地址，不含 /v1beta） */
 export function geminiModelPath(model: string): string {
   return `/v1beta/models/${encodeURIComponent(model)}:generateContent`;

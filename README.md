@@ -25,6 +25,7 @@
 ## 亮点
 
 - **四块工作区**：生成/编辑、视觉分析、Token 与费用估算、历史记录，外加**表情包工坊**。
+- **五种供应商协议，一个右上角切换**：OpenAI Responses、OpenAI Images 兼容中转、Gemini/Nano Banana、Grok（xAI）、OpenRouter（聚合 60+ 模型）；供应商与 Key 存 SQLite，不支持的功能自动置灰。
 - **文档对齐**：两套图像 token 公式（32×32 patch / 512 tile）、30,000 patch 硬拒、`detail` 缩放规则，全部按官方文档实现并带逐步中间结果。
 - **给 agent 用**：内置 MCP 服务端（Streamable HTTP + Bearer 令牌），Claude Code / Cursor / Codex 可直接调用生成、看图、做表情包。
 - **表情包两条路线**：逐张生成（角色锚点 + 参考图一致性）或勾选开源 [MemeSticker](https://github.com/shanliuling/meme-sticker) 技能（2 张 3×2 贴纸表 → 自动切图去底 → 12 张 512 透明 PNG）。
@@ -44,14 +45,24 @@
 | --- | --- |
 | ![历史](screenshots/history-lightbox.png) | ![令牌](screenshots/tokens.png) |
 
+| 供应商管理（SQLite · 五种协议） | OpenRouter 聚合生成（宽高比 / 尺寸档 / 质量 / 格式 / 背景） |
+| --- | --- |
+| ![供应商](screenshots/providers.png) | ![OpenRouter](screenshots/generate-openrouter.png) |
+
+| 能力置灰（Gemini 下视觉分析不可用） |
+| --- |
+| ![置灰](screenshots/analyze-gated.png) |
+
 ## 功能
 
 | 能力 | 说明 |
 | --- | --- |
 | 生成 / 编辑图像 | `tools:[{type:"image_generation"}]`；参考图、`size`/`quality`/`background`/`output_format`、GIF 帧参数、`partial_images` 流式过程图；结果带 `revised_prompt`、usage、费用估算与等价代码 |
 | Images 协议兼容 | 可选 `IMAGE_API_MODE=images`：走 `/images/generations`、`/images/edits` 的异步任务（提交 → 轮询 `/tasks/{task_id}` → 下载 URL），适配 [RightAPI/RC](https://docs.rightapi.io/docs/rc_draw/openai.html) 一类中转，支持 `xhigh`/`max` 质量与 GIF |
-| 多供应商 | 供应商与 API Key 存 SQLite，`/providers` 页面增删改查（Responses / Images 兼容 / Gemini 混用），自动探测在线；Web 下拉切换，MCP `generate_image` 用 `provider` 参数指定，不传自动选在线 |
+| 多供应商 | 供应商与 API Key 存 SQLite，`/providers` 页面增删改查（五种协议混用），自动探测在线；**右上角 header 全局下拉切换**，各页模型与参数联动，不支持的能力自动置灰；MCP `generate_image` 用 `provider` 参数指定，不传自动选在线 |
 | Gemini（Nano Banana） | `mode=gemini` 供应商：Google 官方（同步内联 base64）与兼容中转（异步任务 + URL）都支持；宽高比、1K–8K、原生透明背景、多参考图编辑；生成页/MCP 可直接用 |
+| Grok（xAI） | `mode=grok` 供应商：官方 `grok-imagine-image-2.0`，同步 `b64_json`；宽高比、resolution 1k–2k、质量 auto–medium、最多 5 张参考图编辑（`<IMAGE_0>` 指代）；按张计费并回填 `costUsd` |
+| OpenRouter（聚合） | `mode=openrouter` 供应商：统一 `POST /images`，一个 key 覆盖 GPT Image / Gemini / Seedream / FLUX / Ideogram / Recraft / Qwen / 腾讯等 60+ 模型；宽高比、尺寸档、质量、格式、背景、最多 16 张参考图；成本读 `usage.cost` |
 | 视觉分析 | URL / Base64 data URL / Files API `file_id` 三种输入，1–4 张图，`detail` 按模型能力禁用，返回回答、usage、视觉 token 预估明细 |
 | Token / 费用估算 | 两套公式逐步展开（像素上限 → patch → 预算缩放 → 硬上限 → 模型系数），费用按可编辑单价折算 |
 | 表情包工坊 | 逐张生成（透明 PNG / GIF 动图）或 MemeSticker 技能（12 张 512 透明 PNG），支持批量自定义风格与表情标签、整包 ZIP |
@@ -61,7 +72,7 @@
 
 ## 快速开始
 
-**要求**：Node.js ≥ 22（使用内置 `node:sqlite`），一个可用的 OpenAI API key。
+**要求**：Node.js ≥ 22（使用内置 `node:sqlite`），以及至少一个生图供应商的 API key（OpenAI、RightAPI/RC 一类中转、Google Gemini、xAI Grok 或 OpenRouter 任选；也可以先启动再在 `/providers` 页面填）。
 
 ```bash
 git clone https://github.com/imlinhanchao/pix-smith.git && cd pix-smith
@@ -89,10 +100,11 @@ npm run build && npm start
 | `IMAGE_API_KEY` |  | images 模式 key，默认复用 `OPENAI_API_KEY` |
 | `IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` |  | 异步任务轮询间隔（默认 4000ms）与整体等待上限（默认 600000ms） |
 | `IMAGE_PROVIDERS` |  | **仅首次导入用**：追加的生图供应商 id 列表（逗号分隔），顺序即初始排序；导入后请在 `/providers` 页面维护 |
-| `IMAGE_PROVIDER_<ID>_MODE` |  | 该供应商协议：`responses`（默认）或 `images` |
+| `IMAGE_PROVIDER_<ID>_MODE` |  | 该供应商协议：`responses`（默认）/ `images` / `gemini` / `grok` / `openrouter` |
 | `IMAGE_PROVIDER_<ID>_LABEL` / `_BASE` / `_KEY` / `_MODELS` |  | 显示名 / 端点 / key / 显式图像模型列表；BASE、KEY 不填时跟随对应模式的全局配置 |
 | `GEMINI_API_KEY` |  | 可选。Gemini（Nano Banana）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
 | `XAI_API_KEY` |  | 可选。Grok（xAI）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
+| `OPENROUTER_API_KEY` |  | 可选。OpenRouter 供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
 | `PIXSMITH_ENV_OVERRIDE` |  | `1` 时进程环境变量优先（容器/CI 只用 env 时用）；默认以 `.env` 为主 |
 | `AUTH_USERNAME` | ✅ | 登录用户名 |
 | `AUTH_PASSWORD` | ✅ | 登录密码（**部署前务必修改**） |
@@ -120,7 +132,7 @@ IMAGE_API_KEY=sk-你的key
 
 - 不需要 Responses 的主模型，图像模型直接作为 `model` 发给接口（`gpt-image-2` / `-2.5-flare|sunburst` / `-2.6-flare|sunburst`）。
 - 结果只有临时图片 URL（本项目自动下载保存），没有流式过程图 `partial_images`。
-- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 images 模式下会被明确拒绝**。
+- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 images 供应商下会置灰**（接口层返回 `provider_unsupported`）。
 - 视觉分析、Files API、表情包仍走 `OPENAI_API_BASE` 的 Responses 端点；只想让生成/编辑走中转时，两套配置可以并存。
 - 中转的排队、限流、额度与耗时不受本项目控制；GIF 与 `xhigh`/`max` 大图建议调大 `IMAGE_API_TIMEOUT_MS`。
 
@@ -129,7 +141,7 @@ IMAGE_API_KEY=sk-你的key
 供应商（名称、协议、端点、**API Key**、模型、启用状态、排序）存在 `data/app.db` 的 `providers` 表里，在 **`/providers` 页面**可视化增删改查，无需改 `.env`。API Key 只服务端读取，页面上只显示掩码（如 `sk-c…abcd`）。
 
 - **首次运行**：如果 `providers` 表为空，会把 `.env` 里的供应商作为**一次性种子**导入 SQLite（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 也一并导入）。之后只在页面/接口维护，`.env` 里的 `IMAGE_PROVIDERS` / `IMAGE_PROVIDER_*` 不再生效（保留是为了兼容旧配置和空库初始化）。
-- **在线探测**：`GET {base}/models`（3.5 秒超时，60 秒缓存；404/405 视为在线但无模型目录，用兜底列表；401/403/网络错误视为离线）。
+- **在线探测**（3.5 秒超时，60 秒缓存）：默认 `GET {base}/models`；Gemini 用 `GET {base}/v1beta/models`；OpenRouter 用 `GET {base}/images/models`。2xx 视为在线并缓存模型 id；400/404/405 视为在线但无模型目录（用兜底列表）；401/403/网络错误视为离线。
 - **自动选择**：不指定供应商时，取排序里第一个「启用且在线」的供应商；全部离线则报错并列出每个供应商的原因。显式指定离线供应商会直接尝试，返回真实错误；指定已禁用的会提示去启用。
 - **Web**：供应商下拉在**页面右上角 header**（全站生效，显示在线状态与延迟），生成页/分析页/表情包页都使用当前选中的供应商；切换后各页模型与参数自动联动。
 - **MCP**：`generate_image` 可选参数 `provider`（id 见 `list_models` 的 `providers`）；不传自动选择；`list_models` 返回所有供应商的 `online` / `models` / `mainlineModels` 等，**不返回 API Key**。
@@ -143,8 +155,13 @@ IMAGE_API_KEY=sk-你的key
 | `images` | OpenAI Images 兼容（RightAPI/RC 等） | URL（逐张异步任务） | 无透明背景 / 过程图 |
 | `gemini` | Gemini generateContent（Google 官方或兼容中转，按 base host 自动识别） | Google 内联 base64；中转 URL | 原生透明背景、宽高比 / 1K–8K 档位、多参考图；无过程图 / GIF |
 | `grok` | xAI Grok Imagine（官方 Images API，同步） | `b64_json`（服务端落盘） | 宽高比 / resolution 1k–2k / 质量 auto–medium、最多 5 张参考图编辑；无透明背景 / 过程图 / GIF |
+| `openrouter` | OpenRouter 统一图像 API（聚合 60+ 模型：GPT Image / Gemini / Seedream / FLUX / Ideogram / Recraft / Qwen / 腾讯等） | b64_json 或 24h 签名 URL | 模型、宽高比、尺寸档、质量、格式、背景、最多 16 张参考图；能力随模型不同，透明背景按不支持处理 |
 
 Gemini 供应商在 `/providers` 里添加：mode 选 `gemini`，base 填主机（官方 `https://generativelanguage.googleapis.com`，不要加 `/v1`；中转填网关根地址），模型填 `gemini-nano-banana-3` 等（留空会自动探测）。生成页会切换成 Gemini 参数（宽高比 / 分辨率 / 透明背景），MCP 也可用 `provider` 指定，并支持 `aspect_ratio` / `image_size`。
+
+Grok 供应商在 `/providers` 添加：mode 选 `grok`，base 填 `https://api.x.ai/v1`，key 填 xAI Console 的 `XAI_API_KEY`，模型填 `grok-imagine-image-2.0`（留空自动探测）。生成页会切换成 Grok 参数（宽高比 / resolution / 质量），参考图编辑最多 5 张（多图时提示词用 `<IMAGE_0>`、`<IMAGE_1>` 指代）；不支持透明背景，因此表情包会置灰。
+
+OpenRouter 供应商在 `/providers` 添加：mode 选 `openrouter`，base 填 `https://openrouter.ai/api/v1`，key 填 OpenRouter API key，模型填想启用的 slug（如 `openai/gpt-image-2.6-sunburst`、`bytedance-seed/seedream-4.5`、`black-forest-labs/flux-3-1-image`、`ideogram/ideogram-v4.6`、`recraft/recraft-v4.1`、`qwen/qwen-image-3`，留空自动取 `/images/models`）。生成页切换成 OpenRouter 参数（模型 / 宽高比 / 尺寸档 / 质量 / 格式 / 背景），参考图最多 16 张；透明背景与模型能力随所选模型不同，本项目按「不支持透明」保守处理（表情包会置灰）。OpenRouter 需要账户余额，没有 `:free` 图像模型。
 
 **能力 gating**：当前供应商不支持的功能，侧边栏菜单会置灰、页面整体置灰并禁用（顶部给出原因与切换提示）：
 
@@ -155,9 +172,9 @@ Gemini 供应商在 `/providers` 里添加：mode 选 `gemini`，base 填主机�
 | 表情包 · 逐张静态 | 支持透明背景（`responses` 或 `gemini`） |
 | 表情包 · GIF / MemeSticker 技能 | `responses` |
 
-表情包页的「高级：模型」也改成了下拉：主模型取所选供应商的 `mainlineModels`（仅 responses 模式显示），图像模型取 `models`（Gemini / Grok / Images 模式下只显示图像模型）。
+Grok / OpenRouter / Images 兼容供应商都不支持透明背景，所以在它们下面「表情包」会置灰；视觉分析只有 `responses` 可用。切换右上角供应商即可恢复，无需重启。
 
-Grok 供应商在 `/providers` 添加：mode 选 `grok`，base 填 `https://api.x.ai/v1`，key 填 xAI Console 的 `XAI_API_KEY`，模型填 `grok-imagine-image-2.0`（留空自动探测）。生成页会切换成 Grok 参数（宽高比 / resolution / 质量），参考图编辑最多 5 张（多图时提示词用 `<IMAGE_0>`、`<IMAGE_1>` 指代）；不支持透明背景，因此表情包会置灰。
+表情包页的「高级：模型」也改成了下拉：主模型取所选供应商的 `mainlineModels`（仅 responses 模式显示），图像模型取 `models`（Gemini / Grok / Images 模式下只显示图像模型）。
 
 环境变量只用于**首次导入**（可选）：
 
@@ -170,7 +187,13 @@ IMAGE_PROVIDER_RIGHTAPI_BASE=https://api.site/v1
 IMAGE_PROVIDER_RIGHTAPI_KEY=sk-...
 IMAGE_PROVIDER_OPENAI_MODE=responses
 IMAGE_PROVIDER_OPENAI_LABEL=OpenAI 官方
-# _BASE/_KEY 不填时跟随对应模式的全局配置（responses→OPENAI_*，images→IMAGE_API_*）
+# _MODE 可取 responses / images / gemini / grok / openrouter
+# _BASE/_KEY 不填时跟随对应模式的全局配置（responses→OPENAI_*，images→IMAGE_API_*，gemini→GEMINI_API_KEY，
+# grok→XAI_API_KEY，openrouter→OPENROUTER_API_KEY）
+IMAGE_PROVIDER_GEMINI_MODE=gemini
+IMAGE_PROVIDER_GEMINI_LABEL=Gemini 官方
+IMAGE_PROVIDER_GEMINI_BASE=https://generativelanguage.googleapis.com
+IMAGE_PROVIDER_GEMINI_KEY=AIza...
 ```
 
 > 已经导入后想换 key / 加供应商，直接去 `/providers` 页面操作；`.env` 改动不会影响已存在的数据库记录。需要重置时删除 `providers` 表记录（或删掉 `data/app.db` 重新初始化）。
@@ -203,32 +226,37 @@ claude mcp add --transport http pixsmith http://127.0.0.1:3100/api/mcp \
 ```text
 src/
   app/                        Next.js App Router
-    (studio)/                 需登录的页面：generate / stickers / analyze / calculator / tokens / history
+    (studio)/                 需登录的页面：generate / providers / stickers / analyze / calculator / tokens / history
     login/                    登录页
     api/
-      generate/               生成，SSE 转发过程图
+      generate/               生成/编辑，SSE；按供应商走 responses / images / gemini / grok / openrouter
       stickers/               逐张表情包（SSE）+ skill 路线 + ZIP
       analyze/  files/        视觉分析、Files API 上传
-      models/                 模型目录（5 分钟缓存 + 离线兜底）
+      models/                 模型目录（60 秒供应商探测缓存 + 离线兜底）
+      providers/              供应商与 API Key 的 CRUD / 排序 / 连通性测试
       runs/  assets/  packs/  历史、图片二进制、整包 ZIP
       mcp/                    MCP 端点（JSON-RPC over Streamable HTTP）
       tokens/                 MCP 令牌签发 / 吊销
   lib/
-    auth.ts tokens.ts         会话与令牌
-    db.ts                     node:sqlite schema（runs / assets / api_tokens）
+    env.ts auth.ts tokens.ts  配置加载（.env 优先）、会话与令牌
+    db.ts                     node:sqlite schema（runs / assets / api_tokens / providers / app_meta）
+    providers.ts capabilities.ts  供应商注册表、在线探测、自动选择、能力判定
     openai.ts requests.ts     调用封装与请求构造（前后端共用）
-    images-api.ts             OpenAI Images 协议兼容（异步任务 + 轮询 + URL 落盘）
+    images-api.ts             OpenAI Images 兼容（异步任务 + 轮询 + URL 落盘）
+    gemini-api.ts             Gemini（Google 同步 inlineData / 中转 async + URL）
+    grok-api.ts               Grok（xAI 同步 b64_json）
+    openrouter-api.ts         OpenRouter 统一图像 API（b64_json / 签名 URL）
     vision-tokens.ts pricing.ts   文档公式与计费
     mcp.ts                    MCP 协议与工具实现
     stickers.ts sticker-sheet.ts png.ts zip.ts   表情包生成、切图、打包
     skills/meme-sticker.ts    MemeSticker 技能流水线
     storage.ts codegen.ts     资产落盘、代码片段
-  components/                 侧边栏、品牌图标、复制按钮
+  components/                 侧边栏、右上角供应商切换（ProviderSwitcher / provider-context）、品牌图标、复制按钮
 docs/                         接入与实现文档、品牌资源
-scripts/                      token 公式自检、无依赖 CDP 截图
+scripts/                      token 公式自检、无依赖 CDP 截图、mock 中转与六套 E2E
 ```
 
-- **请求链路**：浏览器 → 同源 `/api/*` → 服务端注入 key → OpenAI；密钥不经过前端。
+- **请求链路**：浏览器 → 同源 `/api/*` → 服务端按所选供应商注入 key → 对应上游（OpenAI / RightAPI / Gemini / xAI / OpenRouter）；密钥不经过前端，接口只回掩码。
 - **数据**：元数据与供应商 API Key 进 SQLite（`data/app.db`），图片落盘 `data/images/`；删除记录会同步删除文件。
 - **鉴权**：`(studio)` 路由组在服务端校验会话，API 未登录一律 401。
 
@@ -245,6 +273,7 @@ npm run test:providers # 多供应商端到端自测（在线探测/自动选择
 npm run test:providers-crud # 供应商 SQLite CRUD 端到端自测（增删改查/排序/测试/密钥落库与掩码）
 npm run test:gemini    # Gemini 供应商端到端自测（relay 异步任务 / inline_data / MCP / 供应商管理）
 npm run test:grok      # Grok（xAI）供应商端到端自测（同步 b64_json / 单图与多图编辑 / MCP / 能力置灰）
+npm run test:openrouter # OpenRouter 聚合供应商端到端自测（/images/models 探测、/images 生成与 input_references 编辑、MCP、CRUD、能力置灰）
 npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 ```
 
@@ -258,13 +287,14 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | 表情包 · 逐张（透明 PNG + GIF） | 3 张 PNG 全成功；GIF896 帧/200ms 透明通道正常 |
 | 表情包 · MemeSticker 技能 | 2 张 3×2 表 → 12 张 512 透明 PNG，93s，0 失败 |
 | Images 兼容模式（RightAPI 协议） | 本地 mock 中转 E2E：文生图 / URL 与 data URL 编辑 / GIF / 提交失败 / 轮询失败 / 超时 / 历史回放 / 进度事件，全部通过 |
-| 多供应商 | 本地 mock E2E：供应商在线探测、离线跳过与自动选择、显式指定（Images / Responses 各一轮）、未知/离线供应商报错、MCP `provider` 参数、表情包自动选在线 Responses 供应商，全部通过 |
+| 多供应商 | 本地 mock E2E：供应商在线探测、离线跳过与自动选择、显式指定（五种协议各一轮）、未知/离线供应商报错、MCP `provider` 参数、表情包自动选在线透明供应商，全部通过 |
 | 供应商 SQLite CRUD | mock E2E：空库种子导入、创建/修改（key 留空不覆盖）/禁用/排序/连通性测试/删除、key 真正写入 SQLite 且接口只回掩码、CRUD 后 `/api/models` 与生成链路生效，全部通过；浏览器实测表单新增成功 |
 | Gemini（Nano Banana 3，真实 key） | Google 官方：1:1/16:9 1K 出图约 8–11s，返回内联 base64；`background: transparent` 得到 1344×756 RGBA 透明 PNG；`inline_data` 参考图编辑正常；MCP `generate_image` + `aspect_ratio/image_size` 正常；中转 flavor 的 E2E（async 任务 + URL）全绿 |
 | 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、Images 下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
 | Grok（xAI，真实 key） | 官方 `grok-imagine-image-2.0`：文生图 16:9/1k 约 10s、编辑（data URL 参考图）约 15s，均返回 b64_json 并落盘；app API 与 MCP `generate_image` 实测通过（done.grok.costUsd 0.04–0.07）；错误/能力置灰 E2E 全绿 |
+| OpenRouter（mock E2E，暂无真实 key） | 9 段全绿：`/images/models` 真实探测（detail=null）、`POST /images` 全字段（含 background:auto）、`input_references` 单/多图与 file_id 拒绝、>16 张 400、探测失败回退、MCP `meta.openrouter`、providers CRUD、能力置灰、错误归一并无明文 key；获得 key 后即可在 `/providers` 启用 |
 | MCP | 握手/工具列表/生成/分析/取图/整包下载全部通过，吊销后 401 |
-| 生产构建 | 通过（6 页面 + 14 个 API 路由） |
+| 生产构建 | 通过（7 个页面 + 22 个 API 路由） |
 
 ## 已知限制
 
@@ -275,6 +305,8 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 - **MCP 认证**：静态 Bearer 令牌，未实现 OAuth 2.1；令牌等于 OpenAI 调用权限，按 agent 分别签发。
 - **Images 兼容模式**：只覆盖生成/编辑（异步任务 + 轮询），不支持透明背景、mask、过程图与 SVG；表情包工坊不可用。中转的排队、限流与耗时不受本项目控制。
 - **Gemini 模式**：Google 官方同步返回、兼容中转走任务轮询；不支持过程图 / mask / GIF，单张按 1K–8K 档位计费。表情包逐张静态模式可用（Banana 3 原生透明）；动态 GIF 与 MemeSticker 技能仍需要 Responses 供应商。
+- **Grok 模式**：官方 Images API 同步返回；无透明背景 / 过程图 / mask / GIF，编辑最多 5 张参考图且不支持 `file_id`；官方结果 URL 有防盗链，本项目统一用 `b64_json` 落盘。仅按张计费（`1k` / `1.5k` / `2k`），4K/8K 档位不适用。
+- **OpenRouter 模式**：能力随所选模型差异很大（参考图数量、尺寸档、是否支持透明），本项目保守按「不支持透明」处理；需账户余额（图像模型无免费档），没有真实 key 时只用 mock E2E 验证过。
 - **局域网访问**：默认绑 `0.0.0.0`，请改掉默认密码，不要直接暴露公网。
 - **供应商 API Key 存 SQLite（明文）**：位于 `data/app.db` 的 `providers` 表，接口只返回掩码；请保护好 `data/` 目录与数据库备份，不要提交/外发该文件。
 
@@ -285,7 +317,7 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | [docs/MCP.md](docs/MCP.md) | MCP 协议、工具参数、客户端配置、排错 |
 | [docs/api-notes.md](docs/api-notes.md) | 从官方文档整理的请求/响应结构、参数、限制（实现依据） |
 | [docs/FOUNDATION.md](docs/FOUNDATION.md) | 页面开发契约（接口、CSS 类、文件归属） |
-| [docs/reference/](docs/reference/) | 抓取的官方文档 Markdown 原文 |
+| [docs/reference/](docs/reference/) | 抓取的官方文档 Markdown 原文（OpenAI 图像/视觉、OpenRouter 图像 API、xAI Grok 图像与 REST API） |
 
 ## 参与贡献
 

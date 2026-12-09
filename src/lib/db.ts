@@ -42,7 +42,7 @@ export interface AssetRecord {
 export interface ProviderRecord {
   id: string;
   label: string;
-  mode: "responses" | "images" | "gemini" | "grok";
+  mode: "responses" | "images" | "gemini" | "grok" | "openrouter";
   base: string;
   api_key: string;
   /** JSON 数组字符串，图像模型 id 列表（空数组表示自动探测） */
@@ -374,7 +374,7 @@ export function countProviderRecords(): number {
 export function insertProviderRecord(rec: {
   id: string;
   label: string;
-  mode: "responses" | "images" | "gemini" | "grok";
+  mode: "responses" | "images" | "gemini" | "grok" | "openrouter";
   base: string;
   apiKey: string;
   models: string[];
@@ -406,7 +406,7 @@ export function updateProviderRecord(
   id: string,
   patch: {
     label?: string;
-    mode?: "responses" | "images" | "gemini" | "grok";
+    mode?: "responses" | "images" | "gemini" | "grok" | "openrouter";
     base?: string;
     apiKey?: string;
     models?: string[];

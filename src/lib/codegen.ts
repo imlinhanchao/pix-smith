@@ -363,3 +363,79 @@ if not item or not item.get("b64_json"):
 with open("output.jpeg", "wb") as f:
     f.write(base64.b64decode(item["b64_json"]))`;
 }
+
+// ------------------------------------------------------------- OpenRouter
+
+/** OpenRouter 统一图像接口的等价 cURL */
+export function toOpenRouterCurl(body: unknown, base: string, path: string): string {
+  const payload = prettyJson(compactDeep(body));
+  const indented = payload
+    .split("\n")
+    .map((line) => `  ${line}`)
+    .join("\n");
+  return `curl ${base.replace(/\/+$/, "")}${path} \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer $OPENROUTER_API_KEY" \\
+  -d '${indented}'`;
+}
+
+/** OpenRouter 统一图像接口的等价 TypeScript（b64_json → 写文件） */
+export function toOpenRouterTypeScript(body: unknown, base: string, path: string): string {
+  const payloadJson = indentedJson(body, "  ");
+  return `import fs from "node:fs";
+
+const BASE_URL = "${base.replace(/\/+$/, "")}";
+const API_KEY = process.env.OPENROUTER_API_KEY!;
+
+const payload = ${payloadJson};
+
+const res = await fetch(\`\${BASE_URL}${path}\`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: \`Bearer \${API_KEY}\` },
+  body: JSON.stringify(payload),
+});
+const data = await res.json();
+if (!res.ok) throw new Error(data?.error?.message ?? "OpenRouter 请求失败");
+
+const item = data.data?.[0];
+if (!item) throw new Error("OpenRouter 没有返回图片");
+
+if (item.b64_json) {
+  fs.writeFileSync("output.png", Buffer.from(item.b64_json, "base64"));
+} else if (item.url) {
+  const img = await fetch(item.url);
+  fs.writeFileSync("output.png", Buffer.from(await img.arrayBuffer()));
+}`;
+}
+
+/** OpenRouter 统一图像接口的等价 Python */
+export function toOpenRouterPython(body: unknown, base: string, path: string): string {
+  const payloadPy = prettyJson(compactDeep(body))
+    .replace(/\btrue\b/g, "True")
+    .replace(/\bfalse\b/g, "False")
+    .replace(/\bnull\b/g, "None");
+  return `import base64
+import requests
+
+BASE_URL = "${base.replace(/\/+$/, "")}"
+API_KEY = "sk-or-v1-..."
+payload = ${payloadPy}
+
+res = requests.post(
+    f"{BASE_URL}${path}",
+    headers={"Authorization": f"Bearer {API_KEY}"},
+    json=payload,
+    timeout=180,
+)
+data = res.json()
+item = (data.get("data") or [None])[0]
+if not item:
+    raise RuntimeError(data.get("error", {}).get("message", "OpenRouter 没有返回图片"))
+
+if item.get("b64_json"):
+    with open("output.png", "wb") as f:
+        f.write(base64.b64decode(item["b64_json"]))
+else:
+    with open("output.png", "wb") as f:
+        f.write(requests.get(item["url"], timeout=120).content)`;
+}

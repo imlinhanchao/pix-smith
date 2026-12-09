@@ -6,7 +6,7 @@ import Link from "next/link";
 interface ProviderRecord {
   id: string;
   label: string;
-  mode: "responses" | "images" | "gemini" | "grok";
+  mode: "responses" | "images" | "gemini" | "grok" | "openrouter";
   base: string;
   /** Gemini 供应商的实现形态：google=官方，relay=兼容中转 */
   geminiFlavor?: "google" | "relay" | null;
@@ -39,7 +39,7 @@ type TestState = { state: "loading" } | { state: "done"; result: TestResult } | 
 
 interface FormState {
   label: string;
-  mode: "responses" | "images" | "gemini" | "grok";
+  mode: "responses" | "images" | "gemini" | "grok" | "openrouter";
   base: string;
   apiKey: string;
   modelsText: string;
@@ -150,11 +150,10 @@ function providerStatus(p: ProviderRecord): { className: string; text: string } 
   return { className: "badge badge-danger", text: "离线" };
 }
 
-/** mode 徽标配色：responses=info，images=warn，gemini=ok，grok=info */
+/** mode 徽标配色：responses/info，images/warn，gemini/ok，grok/openrouter/info */
 function modeBadgeClass(mode: ProviderRecord["mode"]): string {
-  if (mode === "responses") return "badge badge-info";
+  if (mode === "responses" || mode === "grok" || mode === "openrouter") return "badge badge-info";
   if (mode === "images") return "badge badge-warn";
-  if (mode === "grok") return "badge badge-info";
   return "badge badge-ok";
 }
 
@@ -404,8 +403,15 @@ export default function ProvidersPage() {
       ? "https://generativelanguage.googleapis.com"
       : form.mode === "grok"
         ? "https://api.x.ai/v1"
-        : "https://api.example.com/v1");
-  const baseProbe = form.mode === "gemini" ? `${normalizedBase}/v1beta/models` : `${normalizedBase}/models`;
+        : form.mode === "openrouter"
+          ? "https://openrouter.ai/api/v1"
+          : "https://api.example.com/v1");
+  const baseProbe =
+    form.mode === "gemini"
+      ? `${normalizedBase}/v1beta/models`
+      : form.mode === "openrouter"
+        ? `${normalizedBase}/images/models`
+        : `${normalizedBase}/models`;
 
   return (
     <div className="page">
@@ -501,6 +507,7 @@ export default function ProvidersPage() {
                     <option value="images">Images 兼容（RightAPI/RC，异步任务+URL）</option>
                     <option value="gemini">Gemini（Nano Banana）</option>
                     <option value="grok">Grok（xAI）</option>
+                    <option value="openrouter">OpenRouter（聚合）</option>
                   </select>
                   {form.mode === "gemini" && editingId && editingProvider?.geminiFlavor ? (
                     <div className="hint">
@@ -524,7 +531,9 @@ export default function ProvidersPage() {
                         ? "https://generativelanguage.googleapis.com"
                         : form.mode === "grok"
                           ? "https://api.x.ai/v1"
-                          : "https://api.example.com/v1"
+                          : form.mode === "openrouter"
+                            ? "https://openrouter.ai/api/v1"
+                            : "https://api.example.com/v1"
                     }
                   />
                   <div className="hint">
@@ -537,6 +546,11 @@ export default function ProvidersPage() {
                     ) : form.mode === "grok" ? (
                       <>
                         填 <span className="mono">https://api.x.ai/v1</span>（xAI 官方，OpenAI Images 风格）；探测 GET{" "}
+                        <span className="mono">{baseProbe}</span>。
+                      </>
+                    ) : form.mode === "openrouter" ? (
+                      <>
+                        填 <span className="mono">https://openrouter.ai/api/v1</span>；探测 GET{" "}
                         <span className="mono">{baseProbe}</span>。
                       </>
                     ) : (
@@ -563,6 +577,9 @@ export default function ProvidersPage() {
                   />
                   {form.mode === "gemini" ? <div className="hint">Google AI Studio 的 key（或中转 key）。</div> : null}
                   {form.mode === "grok" ? <div className="hint">xAI Console 的 XAI_API_KEY。</div> : null}
+                  {form.mode === "openrouter" ? (
+                    <div className="hint">OpenRouter Dashboard 的 API key。</div>
+                  ) : null}
                   {editingId ? (
                     <div className="hint">
                       当前：<span className="mono">{editingProvider?.keySet ? editingProvider.keyMasked : "未配置"}</span>
@@ -586,7 +603,9 @@ export default function ProvidersPage() {
                         ? "gemini-nano-banana-3, gemini-nano-banana-2.1"
                         : form.mode === "grok"
                           ? "grok-imagine-image-2.0, grok-imagine-image"
-                          : "gpt-image-2.6-sunburst, gpt-image-2.5-sunburst"
+                          : form.mode === "openrouter"
+                            ? "openai/gpt-image-2.6-sunburst, bytedance-seed/seedream-4.5, black-forest-labs/flux-3-1-image"
+                            : "gpt-image-2.6-sunburst, gpt-image-2.5-sunburst"
                     }
                   />
                   <div className="hint">
@@ -600,6 +619,16 @@ export default function ProvidersPage() {
                         如 <span className="mono">grok-imagine-image-2.0</span>、
                         <span className="mono">grok-imagine-image</span>；逗号或换行分隔，留空自动探测{" "}
                         <span className="mono">/models</span>。
+                      </>
+                    ) : form.mode === "openrouter" ? (
+                      <>
+                        如 <span className="mono">openai/gpt-image-2.6-sunburst</span>、
+                        <span className="mono">bytedance-seed/seedream-4.5</span>、
+                        <span className="mono">black-forest-labs/flux-3-1-image</span>、
+                        <span className="mono">ideogram/ideogram-v4.6</span>、
+                        <span className="mono">recraft/recraft-v4.1</span>、
+                        <span className="mono">qwen/qwen-image-3</span>；逗号或换行分隔，留空自动取{" "}
+                        <span className="mono">/images/models</span>。
                       </>
                     ) : (
                       <>
@@ -822,7 +851,8 @@ export default function ProvidersPage() {
                   兼容供应商是异步任务 + URL 结果；<span className="mono">gemini</span>（Nano Banana）走 Google{" "}
                   <span className="mono">generateContent</span>，官方返回内联 base64，兼容中转可能返回 URL；
                   <span className="mono">grok</span>（xAI）走 OpenAI Images 风格的同步接口，返回{" "}
-                  <span className="mono">b64_json</span>
+                  <span className="mono">b64_json</span>；<span className="mono">openrouter</span> 聚合 60+ 图像模型，
+                  统一走 <span className="mono">/images</span> 同步接口
                 </li>
                 <li>
                   在线状态由服务端探测并缓存：<span className="mono">{"{base}"}/models</span>（gemini 为{" "}

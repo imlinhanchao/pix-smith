@@ -19,7 +19,7 @@ export interface StudioProviderSupports {
 export interface StudioProviderInfo {
   id: string;
   label: string;
-  mode: "responses" | "images" | "gemini" | "grok";
+  mode: "responses" | "images" | "gemini" | "grok" | "openrouter";
   base: string;
   online: boolean;
   latencyMs: number | null;
