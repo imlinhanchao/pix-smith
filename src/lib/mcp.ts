@@ -13,8 +13,11 @@ import {
   buildGrokRequest,
   buildOpenRouterRequest,
   buildImagesRequest,
+  geminiModelSupportsTask,
   type AnalyzePayload,
   type GeneratePayload,
+  type GeminiTask,
+  type GeminiThinkingLevel,
   type ImageRef,
 } from "./requests";
 import { findImageCall, outputText } from "./response";
@@ -28,7 +31,7 @@ import { runGeminiTask } from "./gemini-api";
 import { runGrokTask } from "./grok-api";
 import { runOpenRouterTask } from "./openrouter-api";
 import { runImagesTask } from "./images-api";
-import { describeProviders, providerDescriptor, selectProvider, type ImageProvider } from "./providers";
+import { describeProviders, geminiFlavor, providerDescriptor, selectProvider, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
 
 /** 单次 MCP 调用的上下文（来自令牌授权） */
@@ -157,6 +160,21 @@ export const MCP_TOOLS: McpTool[] = [
         output_format: { type: "string", enum: ["png", "webp", "jpeg"], default: "png" },
         moderation: { type: "string", enum: ["auto", "low"], default: "auto" },
         action: { type: "string", enum: ["auto", "generate", "edit"], default: "auto" },
+        task: {
+          type: "string",
+          enum: ["auto", "svg_layering", "layer_decomposition"],
+          description:
+            "Gemini 专用高级任务（需要 Gemini 官方直连 + gemini-nano-banana-3）：auto=标准出图/编辑；svg_layering=可编辑分层 SVG（返回 SVG + 扁平 PNG 预览）；layer_decomposition=把 1 张输入图拆成多个全画布对齐图层（配合 layer_spec 描述要拆出的前景）",
+        },
+        thinking_level: {
+          type: "string",
+          enum: ["minimal", "medium", "high"],
+          description: "Gemini 专用思考档位（默认 medium；图层分解建议 high）",
+        },
+        layer_spec: {
+          type: "string",
+          description: "图层分解用：前景图层描述，一行一个（例如「红色咖啡杯 / 盆栽」）；背景层自动成为第 1 层，总层数 3–6",
+        },
         reference_images: { type: "array", items: IMAGE_REF_SCHEMA, maxItems: 16, description: "参考图，最多 16 张" },
       },
       required: ["prompt"],
@@ -406,6 +424,27 @@ async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = 
     : grokMode
       ? mapGrokQuality(qualityArg)
       : ((qualityArg as "auto" | "low" | "medium" | "high" | "xhigh" | "max" | undefined) ?? "high");
+  // Gemini 高级任务（分层 SVG / 图层分解）：只在官方直连 + nano-banana-3 上开放（与 /api/generate 一致）
+  const geminiTaskRaw = asString(args.task);
+  const geminiTask: GeminiTask =
+    geminiTaskRaw === "svg_layering" || geminiTaskRaw === "layer_decomposition" ? geminiTaskRaw : "auto";
+  const thinkingRaw = asString(args.thinking_level);
+  const thinkingLevel: GeminiThinkingLevel | undefined =
+    thinkingRaw === "minimal" || thinkingRaw === "medium" || thinkingRaw === "high" ? thinkingRaw : undefined;
+  if (geminiTask !== "auto") {
+    if (!geminiMode) {
+      return { content: [text("task（分层 SVG / 图层分解）只支持 Gemini 供应商")], isError: true };
+    }
+    if (geminiFlavor(provider) !== "google") {
+      return { content: [text("分层 SVG / 图层分解需要 Gemini 官方直连（兼容中转不支持 imageConfig.task）")], isError: true };
+    }
+    if (!geminiModelSupportsTask(imageModel)) {
+      return { content: [text("分层能力需要 gemini-nano-banana-3 模型")], isError: true };
+    }
+    if (geminiTask === "layer_decomposition" && images.length !== 1) {
+      return { content: [text("图层分解需要且只需要 1 张参考图（reference_images）")], isError: true };
+    }
+  }
   const payload: GeneratePayload = {
     model: requestedModel ?? "gpt-6.2-astra",
     prompt,
@@ -423,6 +462,7 @@ async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = 
       aspectRatio: asString(args.aspect_ratio),
       imageSize: openrouterMode ? mapOpenRouterSize(asString(args.image_size)) : asString(args.image_size),
       resolution: grokMode ? mapGrokResolution(asString(args.image_size)) : undefined,
+      ...(geminiMode ? { task: geminiTask, thinkingLevel, layerSpec: asString(args.layer_spec) } : {}),
     },
   };
 
@@ -474,23 +514,30 @@ async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = 
         runId,
         provider: providerDescriptor(provider),
         taskId: outcome.taskId,
+        task: outcome.task,
+        layers: outcome.layers,
         assetId: first?.id ?? null,
         mimeType: first?.mime ?? null,
+        // 一次可能返回多张图（图层分解 / 分组 SVG / 交错图文），全部列出
+        assets: outcome.assets.map((a) => ({ assetId: a.id, url: a.url, mime: a.mime })),
+        text: outcome.text || null,
+        parts: outcome.parts.map((part) =>
+          part.kind === "text" ? { type: "text", text: part.text } : { type: "image", assetId: part.assetId, mime: part.mime, url: part.url },
+        ),
         remoteUrl: outcome.urls[0] ?? null,
         gemini: { aspectRatio: outcome.aspectRatio, imageSize: outcome.imageSize },
         usage: outcome.usage,
         status: "completed",
-        note: "Gemini 图片已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。",
+        note: "Gemini 结果已落盘并作为 image content 返回；也可用 get_asset(asset_id) 取回。分层任务会按 z 序返回多张图（第 1 张是背景层）。",
       };
       const content: ToolContent[] = [text(JSON.stringify(meta, null, 2))];
-      if (first) {
-        const asset = getAsset(first.id);
-        if (asset) {
-          try {
-            content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
-          } catch {
-            /* 单张读取失败不影响结果 */
-          }
+      for (const item of outcome.assets) {
+        const asset = getAsset(item.id);
+        if (!asset) continue;
+        try {
+          content.push({ type: "image", data: fs.readFileSync(absPath(asset.file_path)).toString("base64"), mimeType: asset.mime });
+        } catch {
+          /* 单张读取失败不影响结果 */
         }
       }
       return { content };

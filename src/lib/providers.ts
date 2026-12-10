@@ -36,6 +36,12 @@ export interface ProviderSupports {
   fileIdRefs: boolean;
   mask: boolean;
   svg: boolean;
+  /** 分层 SVG（imageConfig.task = SVG_LAYERING）：仅 Gemini 官方直连 + nano-banana-3 */
+  svgLayering: boolean;
+  /** 图层分解：仅 Gemini 官方直连 + nano-banana-3 */
+  layerDecomposition: boolean;
+  /** 交错图文输出：Gemini 官方直连的模型都支持（中转只回图片 URL） */
+  interleavedText: boolean;
 }
 
 export interface ImageProvider {
@@ -127,17 +133,28 @@ const MAX_LABEL = 60;
 const stripSlash = (base: string): string => base.replace(/\/+$/, "");
 
 export function supportsFor(mode: ProviderMode): ProviderSupports {
+  const base: ProviderSupports = {
+    partialImages: false,
+    transparentBackground: false,
+    fileIdRefs: false,
+    mask: false,
+    svg: false,
+    svgLayering: false,
+    layerDecomposition: false,
+    interleavedText: false,
+  };
   if (mode === "openrouter") {
     // OpenRouter 统一图像 API：是否支持透明/参考图取决于具体模型，供应商层保守按不支持透明处理
-    return { partialImages: false, transparentBackground: false, fileIdRefs: false, mask: false, svg: false };
+    return base;
   }
   if (mode === "grok") {
     // Grok Imagine：同步 Images API；不支持透明背景/过程图/遮罩/file_id
-    return { partialImages: false, transparentBackground: false, fileIdRefs: false, mask: false, svg: false };
+    return base;
   }
   if (mode === "gemini") {
-    // Gemini 图像模型：原生透明背景；但没有过程图 / 遮罩 / file_id 参考图 / SVG
-    return { partialImages: false, transparentBackground: true, fileIdRefs: false, mask: false, svg: false };
+    // Gemini 图像模型：原生透明背景；但没有过程图 / 遮罩 / file_id 参考图 / SVG 文件输入。
+    // 分层能力还要看 flavor + 模型，由 supportsForProvider 补齐。
+    return { ...base, transparentBackground: true };
   }
   const images = mode === "images";
   return {
@@ -146,7 +163,21 @@ export function supportsFor(mode: ProviderMode): ProviderSupports {
     fileIdRefs: !images,
     mask: !images,
     svg: !images,
+    svgLayering: false,
+    layerDecomposition: false,
+    interleavedText: false,
   };
+}
+
+/** 结合 flavor 的能力判定：分层 SVG / 图层分解 / 交错图文只对 Gemini 官方直连开放 */
+export function supportsForProvider(provider: Pick<ImageProvider, "mode" | "base">): ProviderSupports {
+  const supports = { ...supportsFor(provider.mode) };
+  if (provider.mode === "gemini" && geminiFlavor(provider) === "google") {
+    supports.svgLayering = true;
+    supports.layerDecomposition = true;
+    supports.interleavedText = true;
+  }
+  return supports;
 }
 
 /** Gemini 供应商形态：官方直连（同步 JSON）还是兼容中转（async + 任务轮询） */
@@ -536,7 +567,7 @@ function publicInfo(provider: ImageProvider, probe: ProviderProbe): ProviderPubl
     models,
     mainlineModels,
     ...paths,
-    supports: supportsFor(provider.mode),
+    supports: supportsForProvider(provider),
     source: provider.source,
     geminiFlavor: geminiFlavor(provider),
   };

@@ -15,7 +15,8 @@
     "test:gemini": "node scripts/test-gemini.mjs",
     "test:grok": "node scripts/test-grok.mjs",
     "test:openrouter": "node scripts/test-openrouter.mjs",
-    "test:token-scope": "node scripts/test-token-scope.mjs"
+    "test:token-scope": "node scripts/test-token-scope.mjs",
+    "test:psd": "node --experimental-strip-types scripts/test-psd.ts"
   },
   "dependencies": {
     "next": "15.5.29",

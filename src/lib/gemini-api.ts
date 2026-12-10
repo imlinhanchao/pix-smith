@@ -7,13 +7,24 @@
  * - 兼容中转（如 RightAPI）：同一路径但请求体带 async:true，先拿 task_id，再轮询
  *   GET {base}/v1/tasks/{id}；完成时 candidates[].content.parts[].text 是图片 URL。
  *
- * 图片最终都会落盘成本地资产；返回结构写入历史（inline base64 会被替换成 assetId，避免塞库）。
+ * 响应被规范成「有序图文块」：
+ * - 一次请求可能返回多张图（图层分解、分组 SVG、交错图文），按 parts 顺序落盘；
+ * - thought 图 / 内部 toolCall、toolResponse / 巨型 thoughtSignature 一律丢弃；
+ * - 历史里 inline base64 换成 assetId，避免把 7–13MB 的响应塞进 SQLite（实测见 docs/plan-nano-banana-advanced.md）。
  */
 import { ENV } from "./env";
 import { OpenAIRequestError, parseOpenAIError, providerFetch } from "./openai";
 import { geminiFlavor, type ImageProvider } from "./providers";
 import type { UsageLike } from "./pricing";
-import { DEFAULT_GEMINI_ASPECT, DEFAULT_GEMINI_IMAGE_SIZE, geminiModelPath, type GeneratePayload, type ImageRef } from "./requests";
+import {
+  buildGeminiRequest,
+  DEFAULT_GEMINI_ASPECT,
+  DEFAULT_GEMINI_IMAGE_SIZE,
+  DEFAULT_GEMINI_TASK_IMAGE_SIZE,
+  geminiModelPath,
+  type GeneratePayload,
+  type ImageRef,
+} from "./requests";
 import { saveImageBuffer } from "./storage";
 
 export interface GeminiProgress {
@@ -29,11 +40,24 @@ export interface GeminiAsset {
   mime: string;
 }
 
+/** 规范化的响应块：文本或图片，保持上游 parts 顺序 */
+export type GeminiOutcomePart =
+  | { kind: "text"; text: string }
+  | { kind: "image"; mime: string; assetId: string; url: string };
+
 export interface GeminiOutcome {
   provider: { id: string; label: string; mode: string };
   taskId: string | null;
   urls: string[];
   assets: GeminiAsset[];
+  /** 有序图文块（交错图文 / 分层输出按此顺序渲染） */
+  parts: GeminiOutcomePart[];
+  /** 所有文本块拼接（没有文本时为空串） */
+  text: string;
+  /** Gemini 任务：auto / svg_layering / layer_decomposition */
+  task: string;
+  /** 图层分解时返回的图片层数 */
+  layers: number | null;
   response: Record<string, unknown>;
   usage: UsageLike | null;
   aspectRatio: string;
@@ -96,29 +120,24 @@ async function refToInlinePart(ref: ImageRef, signal?: AbortSignal): Promise<Rec
   return { inline_data: { mime_type: mime, data: buffer.toString("base64") } };
 }
 
-function imageConfig(payload: GeneratePayload): Record<string, unknown> {
-  const config: Record<string, unknown> = {
-    aspectRatio: payload.params.aspectRatio || DEFAULT_GEMINI_ASPECT,
-    imageSize: payload.params.imageSize || DEFAULT_GEMINI_IMAGE_SIZE,
-  };
-  if (payload.params.background === "transparent") config.background = "transparent";
-  return config;
-}
-
+/**
+ * 用 requests.buildGeminiRequest 构造请求（与生成页预览 / MCP 共用同一份逻辑），
+ * 再把 URL 参考图的 file_data 占位换成下载后的 inline_data。
+ */
 async function buildGeminiBody(
   payload: GeneratePayload,
   provider: ImageProvider,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const parts: Array<Record<string, unknown>> = [{ text: payload.prompt }];
-  for (const ref of payload.images) parts.push(await refToInlinePart(ref, signal));
-  const body: Record<string, unknown> = {
-    contents: [{ role: "user", parts }],
-    generationConfig: {
-      responseModalities: ["TEXT", "IMAGE"],
-      imageConfig: imageConfig(payload),
-    },
-  };
+  const body = buildGeminiRequest(payload);
+  const contents = (body.contents ?? []) as Array<Record<string, unknown>>;
+  const parts = (contents[0]?.parts ?? []) as Array<Record<string, unknown>>;
+  for (let i = 0; i < parts.length; i++) {
+    const fileData = parts[i].file_data as { file_uri?: string } | undefined;
+    if (fileData?.file_uri) {
+      parts[i] = await refToInlinePart({ kind: "url", url: fileData.file_uri }, signal);
+    }
+  }
   if (geminiFlavor(provider) === "relay") body.async = true;
   return body;
 }
@@ -249,26 +268,48 @@ function mapUsage(raw: unknown): UsageLike | null {
   };
 }
 
-function extractImageParts(json: Record<string, unknown>): Array<{ mime: string; data: string } | { url: string }> {
-  const out: Array<{ mime: string; data: string } | { url: string }> = [];
+type RawContentPart =
+  | { kind: "text"; text: string }
+  | { kind: "image"; mime: string; data: string }
+  | { kind: "image"; url: string };
+
+/**
+ * 把 generateContent 的 candidates[].content.parts 规范成有序块：
+ * - 跳过 thought:true（思考过程中的中间图，不是结果）
+ * - 跳过内部 toolCall / toolResponse（SVG 与图层分解实测会带 MEDIA_PROCESSING 工具对）
+ * - text 若是纯 URL 视为中转返回的图片地址
+ * - 兼容少数中转直接回 OpenAI ImagesResponse 形状（data[].url）
+ */
+function extractContentParts(json: Record<string, unknown>): RawContentPart[] {
+  const out: RawContentPart[] = [];
   const candidates = Array.isArray(json.candidates) ? (json.candidates as Array<Record<string, unknown>>) : [];
   for (const candidate of candidates) {
     const content = (candidate?.content ?? null) as Record<string, unknown> | null;
     const parts = Array.isArray(content?.parts) ? (content.parts as Array<Record<string, unknown>>) : [];
     for (const part of parts) {
+      if (part.thought === true) continue;
+      if (part.toolCall || part.toolResponse) continue;
       const inline = (part.inlineData ?? part.inline_data) as Record<string, unknown> | undefined;
       if (inline && typeof inline.data === "string") {
-        out.push({ mime: typeof inline.mimeType === "string" ? inline.mimeType : typeof inline.mime_type === "string" ? inline.mime_type : "image/png", data: inline.data });
+        const mime =
+          typeof inline.mimeType === "string"
+            ? inline.mimeType
+            : typeof inline.mime_type === "string"
+              ? inline.mime_type
+              : "image/png";
+        out.push({ kind: "image", mime, data: inline.data });
         continue;
       }
-      if (typeof part.text === "string" && /^https?:\/\//i.test(part.text.trim())) {
-        out.push({ url: part.text.trim() });
+      if (typeof part.text === "string") {
+        const text = part.text.trim();
+        if (!text) continue;
+        if (/^https?:\/\/\S+$/i.test(text)) out.push({ kind: "image", url: text });
+        else out.push({ kind: "text", text });
       }
     }
   }
-  // 少数中转直接回 OpenAI ImagesResponse 形状
   const data = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
-  for (const item of data) if (typeof item.url === "string") out.push({ url: item.url });
+  for (const item of data) if (typeof item.url === "string") out.push({ kind: "image", url: item.url });
   return out;
 }
 
@@ -283,29 +324,6 @@ async function downloadImage(url: string, signal?: AbortSignal): Promise<{ buffe
   return { buffer: Buffer.from(await res.arrayBuffer()), mime };
 }
 
-function stripInlineData(json: Record<string, unknown>, assetIds: string[]): Record<string, unknown> {
-  const copy = JSON.parse(JSON.stringify(json)) as Record<string, unknown>;
-  let index = 0;
-  const candidates = Array.isArray(copy.candidates) ? (copy.candidates as Array<Record<string, unknown>>) : [];
-  for (const candidate of candidates) {
-    const content = (candidate?.content ?? null) as Record<string, unknown> | null;
-    const parts = Array.isArray(content?.parts) ? (content.parts as Array<Record<string, unknown>>) : [];
-    for (const part of parts) {
-      const inline = (part.inlineData ?? part.inline_data) as Record<string, unknown> | undefined;
-      if (inline && typeof inline.data === "string") {
-        const assetId = assetIds[index] ?? null;
-        index += 1;
-        part.inlineData = {
-          mimeType: typeof inline.mimeType === "string" ? inline.mimeType : typeof inline.mime_type === "string" ? inline.mime_type : "image/png",
-          assetId,
-        };
-        delete part.inline_data;
-      }
-    }
-  }
-  return copy;
-}
-
 function noImageMessage(json: Record<string, unknown>): string {
   const feedback = (json.promptFeedback ?? null) as Record<string, unknown> | null;
   if (feedback && typeof feedback.blockReason === "string") return `Gemini 拒绝了请求：${feedback.blockReason}`;
@@ -315,6 +333,9 @@ function noImageMessage(json: Record<string, unknown>): string {
       return `Gemini 没有返回图片（finishReason: ${candidate.finishReason}）`;
     }
   }
+  // 模型有时只回文本（拒绝/说明），把第一段文本带出来，便于排查
+  const textParts = extractContentParts(json).filter((p): p is { kind: "text"; text: string } => p.kind === "text");
+  if (textParts.length > 0) return `Gemini 没有返回图片，模型回复：${textParts[0].text.slice(0, 300)}`;
   return "Gemini 没有返回图片";
 }
 
@@ -340,8 +361,10 @@ export async function runGeminiTask(opts: {
     throw new OpenAIRequestError(400, { message: "缺少 Gemini 图像模型", code: "missing_image_model", type: "invalid_request_error" });
   }
   const flavor = geminiFlavor(provider);
+  const task = payload.params.task ?? "auto";
   const aspectRatio = payload.params.aspectRatio || DEFAULT_GEMINI_ASPECT;
-  const imageSize = payload.params.imageSize || DEFAULT_GEMINI_IMAGE_SIZE;
+  const imageSize =
+    payload.params.imageSize || (task === "auto" ? DEFAULT_GEMINI_IMAGE_SIZE : DEFAULT_GEMINI_TASK_IMAGE_SIZE);
   const body = await buildGeminiBody(payload, provider, signal);
 
   let finalJson: Record<string, unknown>;
@@ -375,8 +398,8 @@ export async function runGeminiTask(opts: {
     }
   }
 
-  const imageParts = extractImageParts(finalJson);
-  if (imageParts.length === 0) {
+  const rawParts = extractContentParts(finalJson);
+  if (!rawParts.some((part) => part.kind === "image")) {
     throw new OpenAIRequestError(502, {
       message: noImageMessage(finalJson),
       code: "no_image_returned",
@@ -386,12 +409,20 @@ export async function runGeminiTask(opts: {
 
   const assets: GeminiAsset[] = [];
   const urls: string[] = [];
-  for (const part of imageParts) {
+  const parts: GeminiOutcomePart[] = [];
+  for (const part of rawParts) {
+    if (part.kind === "text") {
+      parts.push({ kind: "text", text: part.text });
+      continue;
+    }
     try {
-      const { buffer, mime } = "url" in part ? await downloadImage(part.url, signal) : { buffer: Buffer.from(part.data, "base64"), mime: part.mime };
+      const { buffer, mime } =
+        "url" in part ? await downloadImage(part.url, signal) : { buffer: Buffer.from(part.data, "base64"), mime: part.mime };
       const saved = saveImageBuffer(runId, "output", buffer, mime);
-      assets.push({ id: saved.id, url: `/api/assets/${saved.id}`, mime: saved.mime });
+      const url = `/api/assets/${saved.id}`;
+      assets.push({ id: saved.id, url, mime: saved.mime });
       if ("url" in part) urls.push(part.url);
+      parts.push({ kind: "image", mime: saved.mime, assetId: saved.id, url });
     } catch (err) {
       if (signal?.aborted) throw err;
       /* 单张失败不阻塞其它结果 */
@@ -405,7 +436,15 @@ export async function runGeminiTask(opts: {
     });
   }
 
+  const text = parts
+    .filter((part): part is { kind: "text"; text: string } => part.kind === "text")
+    .map((part) => part.text)
+    .join("\n\n")
+    .trim();
+  const layers = task === "layer_decomposition" ? assets.length : null;
   const usage = mapUsage(finalJson.usageMetadata);
+  // 只存规范化后的结构：剥掉 thoughtSignature / toolCall / toolResponse / inlineData，
+  // 否则一份分层响应的签名就有 5–7MB，历史表会被撑爆。
   const response: Record<string, unknown> = {
     provider: provider.id,
     provider_label: provider.label,
@@ -413,8 +452,13 @@ export async function runGeminiTask(opts: {
     model,
     object: "gemini.generateContent",
     created: Math.floor(Date.now() / 1000),
-    gemini: { aspectRatio, imageSize, flavor },
-    candidates: stripInlineData(finalJson, assets.map((a) => a.id)).candidates ?? null,
+    task,
+    gemini: { aspectRatio, imageSize, flavor, task, layers },
+    parts: parts.map((part) =>
+      part.kind === "text"
+        ? { type: "text", text: part.text }
+        : { type: "image", mimeType: part.mime, assetId: part.assetId, url: part.url },
+    ),
     usageMetadata: finalJson.usageMetadata ?? null,
     assets: assets.map((a) => ({ id: a.id, url: a.url, mime: a.mime })),
     data: urls.map((url) => ({ url })),
@@ -425,6 +469,10 @@ export async function runGeminiTask(opts: {
     taskId,
     urls,
     assets,
+    parts,
+    text,
+    task,
+    layers,
     response,
     usage,
     aspectRatio,

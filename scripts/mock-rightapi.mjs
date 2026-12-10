@@ -13,6 +13,10 @@
  *   GET  /ref.png                                     1×1 PNG（当参考图 URL 用）
  *   GET  /v1beta/models                               Gemini（Nano Banana）兼容中转模型目录（Bearer test-key-gemini）
  *   POST /v1beta/models/{model}:generateContent       Gemini 兼容中转：async:true → task_id；轮询第 3 次返回 candidates 形状
+ *   GET  /googleapis.com/v1beta/models                Gemini「官方直连」形状的 mock（x-goog-api-key: test-key-gemini）
+ *   POST /googleapis.com/v1beta/models/{model}:generateContent
+ *                                                     Google 官方同步形状：直接回 candidates（多图 / SVG / 多模态）；
+ *                                                     用于验证 flavor=google 的分层 SVG、图层分解、交错图文
  *   GET  /xai/v1/models                               Grok（xAI）模型目录（Bearer test-key-xai）
  *   POST /xai/v1/images/generations                    Grok 文生图：同步返回 { data:[{ b64_json }], usage.cost_in_usd_ticks }
  *   POST /xai/v1/images/edits                          Grok 编辑：单图 image / 多图 images（最多 5 张），返回同形状
@@ -31,6 +35,8 @@
  * prompt 关键词（Images 端点）：FAIL_AT_SUBMIT（提交即 failed）、FAIL_AT_POLL（轮询 failed）、HANG（一直 in_progress）
  * prompt 关键词（Responses 端点）：FAIL（返回 500 JSON）
  * prompt 关键词（Gemini generateContent）：FAIL（返回 500 mock gemini failure）
+ * prompt 关键词（Gemini 官方 mock）：SVGLAYER（SVG+PNG 预览 + 内部 toolCall 对）、LAYERS3（3 张图，混合 mime）、
+ *   MULTIPART（text/image 交替）；默认 1 张 PNG。响应里带超大 thoughtSignature，用来验证入库前剥离。
  * prompt 关键词（Grok Images 端点）：FAIL（返回 500 mock xai failure）
  * prompt 关键词（OpenRouter 端点）：FAIL（返回 500 mock openrouter failure）
  * OpenRouter 探测失败开关：state.openrouterProbeFailOnce=true 让下一次 GET images/models 返回 500（探测回退用例）
@@ -142,6 +148,74 @@ function geminiPromptText(contents) {
   return parts.join("\n");
 }
 
+// ---------------------------------------------------------------- Gemini 官方直连 mock
+
+/** SVG 输出的 mock（真正的 image/svg+xml，带 <text>/<g>） */
+const MOCK_SVG_B64 = Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><g id="title"><text x="1" y="5">MOCK</text></g></svg>',
+).toString("base64");
+/** 超大 thoughtSignature：验证服务端入库前会剥离（真实响应里单条 0.4–1.4MB） */
+const MOCK_SIGNATURE = "S".repeat(120_000);
+const MOCK_TOOL_SIGNATURE = "T".repeat(40_000);
+
+function mockImagePart(mime, data, signature) {
+  return { inlineData: { mimeType: mime, data }, ...(signature ? { thoughtSignature: signature } : {}) };
+}
+
+/** 官方同步响应：按 prompt 关键词返回多图 / SVG / 交错图文 */
+function geminiSyncPayload(prompt, model) {
+  const png = PNG_BYTES.toString("base64");
+  const usage = (imageTokens) => ({
+    promptTokenCount: 12,
+    candidatesTokenCount: imageTokens + 40,
+    thoughtsTokenCount: 50,
+    totalTokenCount: 12 + imageTokens + 40 + 50,
+    promptTokensDetails: [{ modality: "TEXT", tokenCount: 12 }],
+    candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: imageTokens }],
+  });
+  const wrap = (parts, imageTokens) => ({
+    candidates: [{ content: { role: "model", parts }, finishReason: "STOP", index: 0 }],
+    usageMetadata: usage(imageTokens),
+    modelVersion: model,
+  });
+
+  if (prompt.includes("SVGLAYER")) {
+    return wrap(
+      [
+        { toolCall: { toolType: "MEDIA_PROCESSING", id: "call_svg" }, thoughtSignature: MOCK_TOOL_SIGNATURE },
+        { toolResponse: { toolType: "MEDIA_PROCESSING", id: "call_svg" }, thoughtSignature: MOCK_TOOL_SIGNATURE },
+        mockImagePart("image/svg+xml", MOCK_SVG_B64),
+        mockImagePart("image/png", png, MOCK_SIGNATURE),
+      ],
+      1120,
+    );
+  }
+  if (prompt.includes("LAYERS3")) {
+    return wrap(
+      [
+        { toolCall: { toolType: "MEDIA_PROCESSING", id: "call_layers" }, thoughtSignature: MOCK_TOOL_SIGNATURE },
+        { toolResponse: { toolType: "MEDIA_PROCESSING", id: "call_layers" }, thoughtSignature: MOCK_TOOL_SIGNATURE },
+        mockImagePart("image/jpeg", png),
+        mockImagePart("image/png", png),
+        mockImagePart("image/png", png, MOCK_SIGNATURE),
+      ],
+      3360,
+    );
+  }
+  if (prompt.includes("MULTIPART")) {
+    return wrap(
+      [
+        { text: "### Step 1: mix" },
+        mockImagePart("image/png", png),
+        { text: "### Step 2: serve" },
+        mockImagePart("image/png", png, MOCK_SIGNATURE),
+      ],
+      2240,
+    );
+  }
+  return wrap([mockImagePart("image/png", png, MOCK_SIGNATURE)], 1120);
+}
+
 /** 从 Responses 的 input（字符串 / content 数组）里拼出 prompt，用于 FAIL 判定 */
 function responsesPromptText(input) {
   if (typeof input === "string") return input;
@@ -229,6 +303,33 @@ export function startMockRightApi(port = 4110) {
         progress: 0,
         message: `任务id: ${taskId}，任务还在处理中，请稍后到异步任务中查看结果`,
       });
+    }
+
+    // Gemini「官方直连」形状的 mock：base 里带 googleapis.com（测试里与服务端 flavor 判定一致）
+    const GOOGLE_PREFIX = "/googleapis.com";
+    if (req.method === "GET" && url.pathname === `${GOOGLE_PREFIX}/v1beta/models`) {
+      if (req.headers["x-goog-api-key"] !== MOCK_GEMINI_KEY) {
+        return sendJson(res, 401, { error: { code: 401, message: "invalid api key", status: "UNAUTHENTICATED" } });
+      }
+      return sendJson(res, 200, { models: GEMINI_MODELS });
+    }
+    const googleGenerate = /^\/googleapis\.com\/v1beta\/models\/([^/]+):generateContent$/.exec(url.pathname);
+    if (req.method === "POST" && googleGenerate) {
+      if (req.headers["x-goog-api-key"] !== MOCK_GEMINI_KEY) {
+        return sendJson(res, 401, { error: { code: 401, message: "invalid api key", status: "UNAUTHENTICATED" } });
+      }
+      const model = decodeURIComponent(googleGenerate[1]);
+      const contents = body?.contents;
+      if (!Array.isArray(contents) || contents.length === 0) {
+        return sendJson(res, 400, {
+          error: { code: 400, message: "mock gemini: missing contents", status: "INVALID_ARGUMENT" },
+        });
+      }
+      const prompt = geminiPromptText(contents);
+      if (prompt.includes("FAIL")) {
+        return sendJson(res, 500, { error: { code: 500, message: "mock gemini failure", status: "INTERNAL" } });
+      }
+      return sendJson(res, 200, geminiSyncPayload(prompt, model));
     }
 
     // Responses 协议（responses 模式供应商）：非流式 JSON，图片以 output[].result 的 base64 返回
@@ -397,14 +498,24 @@ export function startMockRightApi(port = 4110) {
       }
       task.polls += 1;
       // Gemini relay 任务：前两次 in_progress，第 3 次返回 candidates（parts[].text 是图片 URL）
+      // prompt 含 MULTIPART 时返回 text/image 交替的多块（验证有序图文）
       if (task.kind === "gemini") {
         if (task.polls < 3) {
           return sendJson(res, 200, { task_id: taskId, status: "in_progress", progress: 30 });
         }
+        const relayPrompt = geminiPromptText(task.body?.contents);
+        const relayParts = relayPrompt.includes("MULTIPART")
+          ? [
+              { text: "### Step 1: mix" },
+              { text: `${origin}/files/${taskId}.png` },
+              { text: "### Step 2: serve" },
+              { text: `${origin}/files/${taskId}.png` },
+            ]
+          : [{ text: `${origin}/files/${taskId}.png` }];
         return sendJson(res, 200, {
           candidates: [
             {
-              content: { role: "model", parts: [{ text: `${origin}/files/${taskId}.png` }] },
+              content: { role: "model", parts: relayParts },
               finishReason: "STOP",
               index: 0,
             },

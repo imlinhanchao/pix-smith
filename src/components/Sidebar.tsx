@@ -21,6 +21,18 @@ const NAV = [
     ),
   },
   {
+    href: "/layers",
+    label: "图层分解",
+    capability: "layerDecomposition" as keyof ProviderCapabilities,
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+        <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+        <path d="m3 12 9 5 9-5" />
+        <path d="m3 16 9 5 9-5" />
+      </svg>
+    ),
+  },
+  {
     href: "/providers",
     label: "供应商",
     icon: (

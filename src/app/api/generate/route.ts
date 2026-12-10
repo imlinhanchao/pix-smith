@@ -9,8 +9,16 @@ import { runGrokTask } from "@/lib/grok-api";
 import { runOpenRouterTask } from "@/lib/openrouter-api";
 import { runImagesTask } from "@/lib/images-api";
 import { errorPayload, parseOpenAIError, providerFetch } from "@/lib/openai";
-import { buildGenerateRequest, buildGeminiRequest, buildGrokRequest, buildImagesRequest, buildOpenRouterRequest, type GeneratePayload } from "@/lib/requests";
-import { providerDescriptor, selectProvider, type ImageProvider } from "@/lib/providers";
+import {
+  buildGenerateRequest,
+  buildGeminiRequest,
+  buildGrokRequest,
+  buildImagesRequest,
+  buildOpenRouterRequest,
+  geminiModelSupportsTask,
+  type GeneratePayload,
+} from "@/lib/requests";
+import { geminiFlavor, providerDescriptor, selectProvider, type ImageProvider } from "@/lib/providers";
 import { saveBase64Image, sanitizeForStorage } from "@/lib/storage";
 import { findImageCall, outputText } from "@/lib/response";
 import type { UsageLike } from "@/lib/pricing";
@@ -68,6 +76,26 @@ export async function POST(req: NextRequest) {
   }
   if (grokMode && images.length > 5) return fail(400, "Grok 图像编辑最多支持 5 张参考图");
   if (openrouterMode && images.length > 16) return fail(400, "OpenRouter 最多支持 16 张参考图");
+
+  // Gemini 高级任务（分层 SVG / 图层分解）：只在官方直连 + nano-banana-3 上开放
+  const geminiTask = geminiMode ? (params.task ?? "auto") : "auto";
+  if (geminiMode && geminiTask !== "auto") {
+    if (geminiFlavor(provider) !== "google") {
+      return fail(400, "分层 SVG / 图层分解需要 Gemini 官方直连（兼容中转不支持这些能力）", {
+        code: "provider_unsupported",
+        type: "configuration_error",
+      });
+    }
+    if (!geminiModelSupportsTask(params.imageModel)) {
+      return fail(400, "分层能力需要 gemini-nano-banana-3 模型", {
+        code: "model_unsupported",
+        type: "invalid_request_error",
+      });
+    }
+    if (geminiTask === "layer_decomposition" && images.length !== 1) {
+      return fail(400, "图层分解需要且只需要 1 张输入图片", { code: "invalid_image_count", type: "invalid_request_error" });
+    }
+  }
 
   const runId = crypto.randomUUID();
   const generatePayload: GeneratePayload = {
@@ -264,6 +292,10 @@ export async function POST(req: NextRequest) {
           }
         };
         send({ type: "start", runId });
+        // 分层 SVG / 图层分解实测 30–60s+，长静默会被反代掐断，定时推一条进度心跳
+        const heartbeat = setInterval(() => {
+          send({ type: "progress", taskId: "", status: "in_progress", progress: null, message: "模型生成中…" });
+        }, 15_000);
         try {
           const outcome = await runGeminiTask({
             runId,
@@ -278,9 +310,16 @@ export async function POST(req: NextRequest) {
             type: "done",
             runId,
             provider: providerDescriptor(provider),
-            gemini: { aspectRatio: outcome.aspectRatio, imageSize: outcome.imageSize },
-            text: "",
+            gemini: {
+              aspectRatio: outcome.aspectRatio,
+              imageSize: outcome.imageSize,
+              task: outcome.task,
+              layers: outcome.layers,
+            },
+            text: outcome.text,
             asset: outcome.assets[0] ?? null,
+            assets: outcome.assets,
+            parts: outcome.parts,
             remoteUrl: outcome.urls[0] ?? null,
             revisedPrompt: null,
             size: `${outcome.aspectRatio} · ${outcome.imageSize}`,
@@ -296,6 +335,7 @@ export async function POST(req: NextRequest) {
           completeRun(runId, { status: "error", error: { message: p.message, code: p.code, type: p.type } });
           if (!aborted) send({ type: "error", error: p });
         } finally {
+          clearInterval(heartbeat);
           try {
             controller.close();
           } catch {

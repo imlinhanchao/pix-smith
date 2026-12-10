@@ -4,12 +4,19 @@
  */
 export interface CapabilityProvider {
   mode?: "responses" | "images" | "gemini" | string | null;
+  geminiFlavor?: "google" | "relay" | null;
   supports?: {
     partialImages?: boolean;
     transparentBackground?: boolean;
     fileIdRefs?: boolean;
     mask?: boolean;
     svg?: boolean;
+    /** 分层 SVG（task=svg_layering） */
+    svgLayering?: boolean;
+    /** 图层分解（独立页面） */
+    layerDecomposition?: boolean;
+    /** 交错图文输出 */
+    interleavedText?: boolean;
   } | null;
 }
 
@@ -22,6 +29,12 @@ export interface ProviderCapabilities {
   transparent: boolean;
   /** 动态贴纸 / MemeSticker 技能（GIF 与贴纸表切图）：只有 responses 供应商 */
   animatedStickers: boolean;
+  /** 分层 SVG：Gemini 官方直连（docs：nano-banana-3 的 imageConfig.task） */
+  svgLayering: boolean;
+  /** 图层分解：Gemini 官方直连 */
+  layerDecomposition: boolean;
+  /** 交错文本 + 多图输出：Gemini 官方直连 */
+  interleavedText: boolean;
 }
 
 export function providerCapabilities(provider: CapabilityProvider | null | undefined): ProviderCapabilities {
@@ -31,6 +44,9 @@ export function providerCapabilities(provider: CapabilityProvider | null | undef
     analyze: mode === "responses",
     transparent: Boolean(provider?.supports?.transparentBackground),
     animatedStickers: mode === "responses",
+    svgLayering: Boolean(provider?.supports?.svgLayering),
+    layerDecomposition: Boolean(provider?.supports?.layerDecomposition),
+    interleavedText: Boolean(provider?.supports?.interleavedText),
   };
 }
 
@@ -44,6 +60,12 @@ export function unavailableReason(capability: keyof ProviderCapabilities, provid
       return `当前供应商${mode}不支持透明背景：表情包工坊需要 Responses 或 Gemini（Nano Banana）供应商。`;
     case "animatedStickers":
       return `当前供应商${mode}不支持 GIF / 贴纸表：动态表情包与 MemeSticker 技能需要 Responses 供应商。`;
+    case "svgLayering":
+      return `当前供应商${mode}不支持分层 SVG：需要 Gemini 官方直连（兼容中转不支持 imageConfig.task）。`;
+    case "layerDecomposition":
+      return `当前供应商${mode}不支持图层分解：需要 Gemini 官方直连 + gemini-nano-banana-3。`;
+    case "interleavedText":
+      return `当前供应商${mode}不支持交错图文：需要 Gemini 官方直连。`;
     default:
       return `当前供应商${mode}不支持该功能。`;
   }

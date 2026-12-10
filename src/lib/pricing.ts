@@ -9,6 +9,8 @@ export interface ImagePrices {
   cachedImageInputPerM: number;
   textInputPerM: number;
   cachedTextInputPerM: number;
+  /** 文本/思考输出单价（Gemini 把 SVG 标记与 thinking 都按文本输出计费）；0 = 不计入 */
+  textOutputPerM?: number;
 }
 
 /** 默认取自 docs/api-notes.md §5（GPT-Image-2.5 档位的公开单价，美元/百万 token） */
@@ -18,6 +20,20 @@ export const DEFAULT_IMAGE_PRICES: ImagePrices = {
   cachedImageInputPerM: 2,
   textInputPerM: 5,
   cachedTextInputPerM: 1.25,
+  textOutputPerM: 0,
+};
+
+/**
+ * Gemini Nano Banana 3 公开单价（2026-12 官方 pricing 页，美元/百万 token）：
+ * 输入（文本/图片/视频）$1.5；输出文本与思考 $7.5；输出图片 $30（1K=1120 token ≈ $0.0336/张）。
+ */
+export const GEMINI_IMAGE_PRICES: ImagePrices = {
+  imageOutputPerM: 30,
+  imageInputPerM: 1.5,
+  cachedImageInputPerM: 1.5,
+  textInputPerM: 1.5,
+  cachedTextInputPerM: 1.5,
+  textOutputPerM: 7.5,
 };
 
 export const DEFAULT_VISION_PRICE_PER_M = 2.5;
@@ -38,6 +54,7 @@ export interface CostBreakdown {
   imageOutputTokens: number;
   imageInputTokens: number;
   textInputTokens: number;
+  textOutputTokens: number;
   lines: Array<{ label: string; tokens: number; unitPrice: number; usd: number }>;
 }
 
@@ -51,6 +68,8 @@ export function imageGenCost(usage: UsageLike | null | undefined, prices: ImageP
   const imageOutputTokens = num(u.output_tokens_details?.image_tokens ?? u.output_tokens);
   const imageInputTokens = num(u.input_tokens_details?.image_tokens);
   const textInputTokens = num(u.input_tokens_details?.text_tokens);
+  // Gemini 的 SVG 标记 / thinking 都算文本输出；OpenAI 的 textOutputPerM 为 0，不影响原有估算
+  const textOutputTokens = Math.max(num(u.output_tokens) - imageOutputTokens, 0);
   const lines = [
     {
       label: "图像输出",
@@ -70,12 +89,23 @@ export function imageGenCost(usage: UsageLike | null | undefined, prices: ImageP
       unitPrice: prices.textInputPerM,
       usd: (textInputTokens / 1_000_000) * prices.textInputPerM,
     },
+    ...(prices.textOutputPerM && prices.textOutputPerM > 0
+      ? [
+          {
+            label: "文本+思考输出",
+            tokens: textOutputTokens,
+            unitPrice: prices.textOutputPerM,
+            usd: (textOutputTokens / 1_000_000) * prices.textOutputPerM,
+          },
+        ]
+      : []),
   ];
   return {
     usd: lines.reduce((sum, l) => sum + l.usd, 0),
     imageOutputTokens,
     imageInputTokens,
     textInputTokens,
+    textOutputTokens,
     lines,
   };
 }

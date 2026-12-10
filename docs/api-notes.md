@@ -291,6 +291,26 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 
 费用按 token 计；1K 图约 1–2 美分（以 Google 账单为准）。usage 字段：`promptTokenCount`、`candidatesTokenCount`、`thoughtsTokenCount`、`promptTokensDetails[].modality`、`candidatesTokensDetails[].modality`。
 
+### 10.4 高级能力（2026-12-10 真机实测，付费 key）
+
+三者在 `generateContent` 上都能用，**只在官方直连（`geminiFlavor=google`）+ `gemini-nano-banana-3`** 上开放；兼容中转的 async+URL 形态不传 `imageConfig.task`、也没有多图语义，实现里统一置灰。
+
+| 能力 | 请求 | 响应 | 计费（实测） |
+| --- | --- | --- | --- |
+| 分层 SVG | `imageConfig.task="SVG_LAYERING"`（v1beta），`aspectRatio` + `imageSize`，单轮、不支持 tools | 先出现 2 个 `MEDIA_PROCESSING` 的 `toolCall`/`toolResponse`（无图数据，丢弃），随后 1 个 `image/svg+xml` + 1 个 PNG 预览 | 1K/3:4 50.6s；1120 图像 token + 4372 文本（SVG 标记）+ 4578 思考 ≈ $0.10 |
+| 图层分解 | 无专用参数，prompt 驱动：传输入图 + “拆成 N 个 full-canvas registered layers…”，`thinkingLevel` 建议 HIGH，`aspectRatio` 与输入一致，**不要传 background** | 多个非 thought `inlineData`，按 z 序：第 0 层 inpaint 背景（默认 JPEG，不透明），1..N 层透明 RGBA PNG，均与原图同画布 | 1K/3 层 30.5s；3×1120 图像 token + 思考 ≈ $0.13（按层计费） |
+| 交错图文 | 无新参数，`responseModalities:["TEXT","IMAGE"]` 即可 | `parts` 里 text 与 image 交替（文本是 Markdown，图片带 `thoughtSignature`）；单次可返回多张图 | 1K/3 图 13.6s；3×1120 图像 + 109 文本 + 813 思考 ≈ $0.11 |
+
+实现要点（`src/lib/gemini-api.ts`）：
+
+- 解析时跳过 `part.thought === true`（思考中间图）与 `toolCall` / `toolResponse`（内部工具），文本若是纯 URL 视为中转图片；
+- 响应规范成有序 `parts` + `assets` 后入库：**必须剥掉 `thoughtSignature`**（实测单条 0.4–1.4MB，一份 SVG 响应 7.3MB、图层响应 12.7MB）+ 内联 base64，否则历史表会被撑爆；
+- `assets` 顺序即 z 序：`listAssets` 用 `ORDER BY created_at, rowid` 兜底（同毫秒写入）；
+- 分层任务默认 1K（`DEFAULT_GEMINI_TASK_IMAGE_SIZE`），SSE 15s 心跳防反代断流；
+- 能力门控在 `/api/generate`、MCP 与前端三处一致：非官方直连 → `provider_unsupported`，非 NB3 → `model_unsupported`，分解输入图数 ≠1 → `invalid_image_count`；
+- **`imageConfig.imageOutputOptions` 是 Vertex 专属字段**：Gemini API（generativelanguage v1beta）实测返回 400 `Unknown name "imageOutputOptions"`，所以图层分解的背景层拿不到 PNG（默认 JPEG）；需要 PNG 的链路（如 PSD 导出）在前端用 canvas 解码任意格式。
+- 单价：输入 $1.5/M、文本+思考输出 $7.5/M、图像输出 $30/M（1K=1120≈$0.0336，2K=1680≈$0.0504）；SVG 的文本与思考占成本约 2/3，`pricing.ts` 已加“文本+思考输出”行。
+
 
 ## 11. Grok（xAI）图像供应商
 

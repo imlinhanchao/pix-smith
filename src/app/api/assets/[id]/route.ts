@@ -19,10 +19,20 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 
   try {
     const buf = fs.readFileSync(asset.file_path.startsWith("/") ? asset.file_path : `${process.cwd()}/${asset.file_path}`);
+    // SVG 是模型生成的不可信内容：同源直接打开可能执行脚本，必须加 CSP 沙箱 + nosniff。
+    // 页面里只允许用 <img> 引用（<img> 不执行脚本）。
+    const isSvg = asset.mime === "image/svg+xml";
     return new Response(new Uint8Array(buf), {
       headers: {
         "content-type": asset.mime,
         "content-length": String(buf.length),
+        "x-content-type-options": "nosniff",
+        ...(isSvg
+          ? {
+              "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src https:",
+              "content-disposition": `inline; filename="${asset.id}.svg"`,
+            }
+          : {}),
         // 资源 id 不可变，可长缓存
         "cache-control": "private, max-age=31536000, immutable",
       },

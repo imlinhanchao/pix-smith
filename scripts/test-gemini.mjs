@@ -7,7 +7,7 @@
  *    2) /api/generate 无参考图：async:true 提交、contents.parts[0].text、imageConfig 透传、responseModalities 含 IMAGE、
  *       轮询 candidates → 下载落盘、done.provider / done.gemini、历史 request._provider / _model
  *    3) /api/generate 参考图 data URL：contents.parts 里 inline_data（mime_type + 纯 base64）
- *    4) MCP：令牌 → initialize → generate_image(provider/aspect_ratio/image_size) → list_models
+ *    3b) 官方直连（flavor=google）：分层 SVG（imageConfig.task / thinking 大写 / SVG+CSP / 历史剥签名）\n *    3c) 图层分解：注册层提示词 / 1 张输入图 / 3 张混合 mime 资产 / z 序保持\n *    3d) 交错图文：parts 顺序保留 / done.text 汇总 / 多图资产\n *    3e) 能力门控：中转 provider_unsupported / 非 NB3 model_unsupported / 缺图 invalid_image_count\n *    4) MCP：令牌 → initialize → generate_image(provider/aspect_ratio/image_size) → list_models
  *    5) /api/providers：创建 mode=gemini 供应商（201 / geminiFlavor=relay / 掩码 key）→ /api/models 生效 → 删除
  *    6) 错误路径：prompt 含 FAIL → SSE error（mock gemini failure）
  *    6b) 能力置灰：analyze 拒绝 gemini（仅 responses）；stickers 静态可走 gemini、animated 拒绝；
@@ -220,12 +220,18 @@ async function main() {
     IMAGE_API_TIMEOUT_MS: "8000",
 
     // Gemini 供应商：base 不带 /v1 → host 是 127.0.0.1 → relay flavor
-    IMAGE_PROVIDERS: "gemini1",
+    IMAGE_PROVIDERS: "gemini1,gemini-google",
     IMAGE_PROVIDER_GEMINI1_MODE: "gemini",
     IMAGE_PROVIDER_GEMINI1_LABEL: "Gemini 官方",
     IMAGE_PROVIDER_GEMINI1_BASE: `${MOCK}`,
     IMAGE_PROVIDER_GEMINI1_KEY: KEY_GEMINI,
     IMAGE_PROVIDER_GEMINI1_MODELS: MOCK_IMAGE_MODEL,
+    // 「官方直连」形状（base 里带 googleapis.com → flavor=google，同步 JSON + 多图）
+    IMAGE_PROVIDER_GEMINI_GOOGLE_MODE: "gemini",
+    IMAGE_PROVIDER_GEMINI_GOOGLE_LABEL: "Gemini 官方直连 mock",
+    IMAGE_PROVIDER_GEMINI_GOOGLE_BASE: `${MOCK}/googleapis.com`,
+    IMAGE_PROVIDER_GEMINI_GOOGLE_KEY: KEY_GEMINI,
+    IMAGE_PROVIDER_GEMINI_GOOGLE_MODELS: MOCK_IMAGE_MODEL,
 
     DB_PATH: ".tmp/e2e-gemini/app.db",
     IMAGE_DIR: ".tmp/e2e-gemini/images",
@@ -300,6 +306,11 @@ async function main() {
       return [...slice].reverse().find((r) => /^\/v1beta\/models\/[^/]+:generateContent$/.test(r.path));
     }
 
+    /** Google 官方直连形状的 mock（base 里带 googleapis.com） */
+    function pickGoogleGenerate(slice) {
+      return [...slice].reverse().find((r) => /^\/googleapis\.com\/v1beta\/models\/[^/]+:generateContent$/.test(r.path));
+    }
+
     // ---------------------------------------------------------------- 1) /api/models
     const modelsRes = await request(`${APP}/api/models`, authed({ method: "GET" }));
     const modelsBody = await readBody(modelsRes);
@@ -317,6 +328,20 @@ async function main() {
       gemini1.supports && gemini1.supports.transparentBackground === true,
       `gemini 应支持透明背景（原生 provider）：${snippet(gemini1.supports)}`,
     );
+    // 分层能力只在「官方直连」上开放：relay 全 false，google 全 true
+    assert.equal(gemini1.supports?.svgLayering, false, `relay 不应支持分层 SVG：${snippet(gemini1.supports)}`);
+    assert.equal(gemini1.supports?.layerDecomposition, false, `relay 不应支持图层分解：${snippet(gemini1.supports)}`);
+    const geminiGoogle = models.providers.find((p) => p?.id === "gemini-google");
+    assert.ok(geminiGoogle, `/api/models 应包含 gemini-google：${snippet(models.providers.map((p) => p?.id))}`);
+    assert.equal(geminiGoogle.geminiFlavor, "google", `base 含 googleapis.com 应是 google flavor：${snippet(geminiGoogle)}`);
+    assert.equal(geminiGoogle.supports?.svgLayering, true, `google flavor 应支持分层 SVG：${snippet(geminiGoogle.supports)}`);
+    assert.equal(
+      geminiGoogle.supports?.layerDecomposition,
+      true,
+      `google flavor 应支持图层分解：${snippet(geminiGoogle.supports)}`,
+    );
+    assert.equal(geminiGoogle.supports?.interleavedText, true, `google flavor 应支持交错图文：${snippet(geminiGoogle.supports)}`);
+    assert.equal(geminiGoogle.asyncTasks, false, `google flavor 应是同步调用：${snippet(geminiGoogle)}`);
     assert.ok(
       Array.isArray(gemini1.models) && gemini1.models.includes(MOCK_IMAGE_MODEL),
       `gemini1.models 应含 ${MOCK_IMAGE_MODEL}：${snippet(gemini1.models)}`,
@@ -453,6 +478,171 @@ async function main() {
     assert.equal(refImageConfig.aspectRatio, "1:1", `参考图 imageConfig.aspectRatio 应为 1:1：${snippet(refImageConfig)}`);
     assert.equal(refImageConfig.imageSize, "1K", `参考图 imageConfig.imageSize 应为 1K：${snippet(refImageConfig)}`);
     console.log("[ok] 参考图：contents.parts 带 text + inline_data（image/png + 纯 base64）/ aspectRatio 与 imageSize 透传");
+
+    // ---------------------------------------------------------------- 3b) 官方直连：分层 SVG / 图层分解 / 交错图文
+    // 完整 prompt / 响应形状见 docs/plan-nano-banana-advanced.md（2026-12-10 真机验证）
+    const beforeSvg = seen.length;
+    const svg = await postGenerate({
+      provider: "gemini-google",
+      model: "gemini-any",
+      prompt: "SVGLAYER 建一张爵士音乐节海报",
+      images: [],
+      params: {
+        ...BASE_PARAMS,
+        background: "transparent",
+        imageModel: MOCK_IMAGE_MODEL,
+        aspectRatio: "3:4",
+        imageSize: "1K",
+        task: "svg_layering",
+        thinkingLevel: "medium",
+      },
+    });
+    assert.equal(svg.status, 200, `分层 SVG 返回 ${svg.status}：${snippet(svg.text)}`);
+    const svgDone = pickDone(svg.events, svg.json);
+    assert.ok(svgDone, `分层 SVG 缺少 done：${snippet(svg.text)}`);
+    assert.equal(svgDone.gemini?.task, "svg_layering", `done.gemini.task 应为 svg_layering：${snippet(svgDone.gemini)}`);
+    assert.ok(Array.isArray(svgDone.parts) && svgDone.parts.length === 2, `应返回 SVG + 预览 2 个 part：${snippet(svgDone.parts)}`);
+    assert.equal(svgDone.parts[0].kind, "image", `part[0] 应是 image：${snippet(svgDone.parts[0])}`);
+    assert.equal(svgDone.parts[0].mime, "image/svg+xml", `part[0] 应是 SVG：${snippet(svgDone.parts[0])}`);
+    assert.equal(svgDone.parts[1].mime, "image/png", `part[1] 应是 PNG 预览：${snippet(svgDone.parts[1])}`);
+    assert.ok(Array.isArray(svgDone.assets) && svgDone.assets.length === 2, `done.assets 应有 2 张：${snippet(svgDone.assets)}`);
+    assert.equal(svgDone.assets[0].mime, "image/svg+xml", `assets[0] 应是 svg：${snippet(svgDone.assets)}`);
+    const svgReq = pickGoogleGenerate(seen.slice(beforeSvg));
+    assert.ok(svgReq, `mock 没收到官方直连请求：${snippet(seen.slice(beforeSvg).map((r) => r.path))}`);
+    const svgCfg = svgReq.body?.generationConfig?.imageConfig;
+    assert.equal(svgReq.body?.async, undefined, `Google 官方直连不应带 async：${snippet(svgReq.body)}`);
+    assert.equal(svgCfg?.task, "SVG_LAYERING", `imageConfig.task 应为 SVG_LAYERING：${snippet(svgCfg)}`);
+    assert.equal(svgCfg?.aspectRatio, "3:4", `aspectRatio 应透传：${snippet(svgCfg)}`);
+    assert.equal(svgCfg?.imageSize, "1K", `分层任务默认 1K：${snippet(svgCfg)}`);
+    assert.equal(svgCfg?.background, undefined, `SVG 任务不应传 background：${snippet(svgCfg)}`);
+    assert.equal(
+      svgReq.body?.generationConfig?.thinkingConfig?.thinkingLevel,
+      "MEDIUM",
+      `thinkingLevel 应大写透传：${snippet(svgReq.body?.generationConfig)}`,
+    );
+    // SVG 资产：正确 content-type + 防同源脚本执行的 CSP
+    const svgRes = await request(`${APP}${svgDone.assets[0].url}`, { headers: { cookie } }, 10_000);
+    assert.equal(svgRes.headers.get("content-type"), "image/svg+xml", `SVG 资产 content-type 应正确`);
+    assert.ok(
+      (svgRes.headers.get("content-security-policy") ?? "").includes("default-src 'none'"),
+      `SVG 资产应带 CSP 沙箱：${svgRes.headers.get("content-security-policy")}`,
+    );
+    assert.equal(svgRes.headers.get("x-content-type-options"), "nosniff", "SVG 资产应带 nosniff");
+    const svgText = await svgRes.text();
+    assert.ok(svgText.includes("<svg"), `SVG 内容应可读：${snippet(svgText, 200)}`);
+    // 历史：巨型 thoughtSignature / 内部工具调用必须剥离
+    const svgRun = await (await request(`${APP}/api/runs/${svgDone.runId}`, { headers: { cookie } })).json();
+    const svgStored = JSON.stringify(svgRun.response ?? {});
+    assert.ok(svgStored.length < 50_000, `历史响应应剥离签名（当前 ${svgStored.length} 字节）`);
+    assert.ok(!svgStored.includes("thoughtSignature"), "历史响应不应含 thoughtSignature");
+    assert.ok(!svgStored.includes("toolCall"), "历史响应不应含 toolCall");
+    assert.equal(svgRun.assets?.length, 2, `历史应有 2 个资产：${snippet(svgRun.assets)}`);
+    assert.equal(svgRun.assets[0].mime, "image/svg+xml", `历史资产顺序应保持：${snippet(svgRun.assets)}`);
+    assert.equal(svgRun.response?.parts?.[1]?.type, "image", `历史 parts 应保留：${snippet(svgRun.response?.parts)}`);
+    assert.ok(svgRun.response?.parts?.[1]?.assetId, `历史 part 应回填 assetId：${snippet(svgRun.response?.parts)}`);
+    console.log("[ok] 分层 SVG：imageConfig.task / thinking 大写 / SVG+CSP / 多 part 与历史剥离签名");
+
+    // ---------------------------------------------------------------- 3c) 图层分解：注册层提示词 + 多图 + z 序
+    const beforeLayers = seen.length;
+    const layers = await postGenerate({
+      provider: "gemini-google",
+      model: "gemini-any",
+      prompt: "把这张图拆层",
+      images: [{ kind: "data", dataUrl }],
+      params: {
+        ...BASE_PARAMS,
+        imageModel: MOCK_IMAGE_MODEL,
+        aspectRatio: "1:1",
+        imageSize: "1K",
+        task: "layer_decomposition",
+        layerSpec: "LAYERS3 红色咖啡杯\n盆栽蕨类",
+        thinkingLevel: "high",
+      },
+    });
+    assert.equal(layers.status, 200, `图层分解返回 ${layers.status}：${snippet(layers.text)}`);
+    const layersDone = pickDone(layers.events, layers.json);
+    assert.ok(layersDone, `图层分解缺少 done：${snippet(layers.text)}`);
+    assert.equal(layersDone.gemini?.task, "layer_decomposition", `task 应为 layer_decomposition：${snippet(layersDone.gemini)}`);
+    assert.equal(layersDone.gemini?.layers, 3, `应返回 3 层：${snippet(layersDone.gemini)}`);
+    assert.equal(layersDone.assets?.length, 3, `done.assets 应有 3 张：${snippet(layersDone.assets)}`);
+    assert.equal(layersDone.assets[0].mime, "image/jpeg", `第 1 层（背景）默认 JPEG：${snippet(layersDone.assets)}`);
+    assert.equal(layersDone.assets[1].mime, "image/png", `前景层应是 PNG：${snippet(layersDone.assets)}`);
+    const layersReq = pickGoogleGenerate(seen.slice(beforeLayers));
+    assert.ok(layersReq, `mock 没收到图层分解请求：${snippet(seen.slice(beforeLayers).map((r) => r.path))}`);
+    const layerParts = layersReq.body?.contents?.[0]?.parts ?? [];
+    const composed = String(layerParts[0]?.text ?? "");
+    assert.ok(
+      composed.includes("Decompose this image into 3 separate full-canvas registered layers"),
+      `应由服务端拼注册层提示词：${snippet(composed)}`,
+    );
+    assert.ok(composed.includes("红色咖啡杯"), `提示词应包含用户图层描述：${snippet(composed)}`);
+    assert.ok(layerParts.some((p) => pickInlineData(p)), `图层分解应带输入图 inline_data：${snippet(layerParts)}`);
+    assert.equal(
+      layersReq.body?.generationConfig?.imageConfig?.task,
+      undefined,
+      `图层分解不应带 task（prompt 驱动）：${snippet(layersReq.body?.generationConfig)}`,
+    );
+    assert.equal(
+      layersReq.body?.generationConfig?.imageConfig?.background,
+      undefined,
+      `图层分解不应传 background：${snippet(layersReq.body?.generationConfig)}`,
+    );
+    const layersRun = await (await request(`${APP}/api/runs/${layersDone.runId}`, { headers: { cookie } })).json();
+    assert.deepEqual(
+      layersRun.assets?.map((a) => a.mime),
+      ["image/jpeg", "image/png", "image/png"],
+      `历史资产必须保持 z 序：${snippet(layersRun.assets)}`,
+    );
+    console.log("[ok] 图层分解：注册层提示词 / 1 张输入图 / 3 张混合 mime 资产 / z 序保持");
+
+    // ---------------------------------------------------------------- 3d) 交错图文（relay 也能回多块）
+    const multi = await postGenerate({
+      provider: "gemini1",
+      model: "gemini-any",
+      prompt: "MULTIPART 三步柠檬茶食谱",
+      images: [],
+      params: { ...BASE_PARAMS, imageModel: MOCK_IMAGE_MODEL, aspectRatio: "1:1", imageSize: "1K" },
+    });
+    assert.equal(multi.status, 200, `交错图文返回 ${multi.status}：${snippet(multi.text)}`);
+    const multiDone = pickDone(multi.events, multi.json);
+    assert.ok(multiDone, `交错图文缺少 done：${snippet(multi.text)}`);
+    const multiParts = multiDone.parts ?? [];
+    assert.equal(multiParts.length, 4, `应是 text/image 交替 4 块：${snippet(multiParts)}`);
+    assert.equal(multiParts[0].kind, "text", `第 1 块应是 text：${snippet(multiParts[0])}`);
+    assert.equal(multiParts[1].kind, "image", `第 2 块应是 image：${snippet(multiParts[1])}`);
+    assert.ok(String(multiDone.text ?? "").includes("Step 1"), `done.text 应汇总文本块：${snippet(multiDone.text)}`);
+    assert.equal(multiDone.assets?.length, 2, `交错图文应有 2 张图：${snippet(multiDone.assets)}`);
+    console.log("[ok] 交错图文：parts 顺序保留 / done.text 汇总 / 多图资产");
+
+    // ---------------------------------------------------------------- 3e) 能力门控
+    const relayTask = await postGenerate({
+      provider: "gemini1",
+      model: "gemini-any",
+      prompt: "SVGLAYER",
+      images: [],
+      params: { ...BASE_PARAMS, imageModel: MOCK_IMAGE_MODEL, task: "svg_layering" },
+    });
+    assert.equal(relayTask.status, 400, `中转供应商分层任务应 400：${snippet(relayTask.text)}`);
+    assert.equal(relayTask.json?.error?.code, "provider_unsupported", `错误码应是 provider_unsupported：${snippet(relayTask.json)}`);
+    const badModel = await postGenerate({
+      provider: "gemini-google",
+      model: "gemini-any",
+      prompt: "SVGLAYER",
+      images: [],
+      params: { ...BASE_PARAMS, imageModel: MOCK_MODEL_2, task: "svg_layering" },
+    });
+    assert.equal(badModel.status, 400, `非 nano-banana-3 应 400：${snippet(badModel.text)}`);
+    assert.equal(badModel.json?.error?.code, "model_unsupported", `错误码应是 model_unsupported：${snippet(badModel.json)}`);
+    const noImage = await postGenerate({
+      provider: "gemini-google",
+      model: "gemini-any",
+      prompt: "拆层",
+      images: [],
+      params: { ...BASE_PARAMS, imageModel: MOCK_IMAGE_MODEL, task: "layer_decomposition", layerSpec: "杯子\n盆栽" },
+    });
+    assert.equal(noImage.status, 400, `图层分解缺输入图应 400：${snippet(noImage.text)}`);
+    assert.equal(noImage.json?.error?.code, "invalid_image_count", `错误码应是 invalid_image_count：${snippet(noImage.json)}`);
+    console.log("[ok] 能力门控：中转 provider_unsupported / 非 NB3 model_unsupported / 缺图 invalid_image_count");
 
     // ---------------------------------------------------------------- 4) MCP
     const tokenRes = await request(

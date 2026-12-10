@@ -26,6 +26,7 @@
 
 - **四块工作区**：生成/编辑、视觉分析、Token 与费用估算、历史记录，外加**表情包工坊**。
 - **五种供应商协议，一个右上角切换**：OpenAI Responses、OpenAI Images 兼容中转、Gemini/Nano Banana、Grok（xAI）、OpenRouter（聚合 60+ 模型）；供应商与 Key 存 SQLite，不支持的功能自动置灰。
+- **Gemini 高级图像能力**：分层 SVG（`imageConfig.task=SVG_LAYERING`，返回可编辑矢量 + 预览）、**图层分解**（独立页面，把一张图拆成背景 + 多个透明前景层）、**交错文本 + 多图输出**（有序 parts 渲染，文本走 Markdown）。仅 Gemini 官方直连 + `gemini-nano-banana-3`，中转自动置灰。
 - **文档对齐**：两套图像 token 公式（32×32 patch / 512 tile）、30,000 patch 硬拒、`detail` 缩放规则，全部按官方文档实现并带逐步中间结果。
 - **给 agent 用**：内置 MCP 服务端（Streamable HTTP + Bearer 令牌），Claude Code / Cursor / Codex 可直接调用生成、看图、做表情包。
 - **表情包两条路线**：逐张生成（角色锚点 + 参考图一致性）或勾选开源 [MemeSticker](https://github.com/shanliuling/meme-sticker) 技能（2 张 3×2 贴纸表 → 自动切图去底 → 12 张 512 透明 PNG）。
@@ -60,7 +61,7 @@
 | 生成 / 编辑图像 | `tools:[{type:"image_generation"}]`；参考图、`size`/`quality`/`background`/`output_format`、GIF 帧参数、`partial_images` 流式过程图；结果带 `revised_prompt`、usage、费用估算与等价代码 |
 | Images 协议兼容 | 可选 `IMAGE_API_MODE=images`：走 `/images/generations`、`/images/edits` 的异步任务（提交 → 轮询 `/tasks/{task_id}` → 下载 URL），适配 [RightAPI/RC](https://docs.rightapi.io/docs/rc_draw/openai.html) 一类中转，支持 `xhigh`/`max` 质量与 GIF |
 | 多供应商 | 供应商与 API Key 存 SQLite，`/providers` 页面增删改查（五种协议混用），自动探测在线；**右上角 header 全局下拉切换**，各页模型与参数联动，不支持的能力自动置灰；MCP `generate_image` 用 `provider` 参数指定，不传自动选在线 |
-| Gemini（Nano Banana） | `mode=gemini` 供应商：Google 官方（同步内联 base64）与兼容中转（异步任务 + URL）都支持；宽高比、1K–8K、原生透明背景、多参考图编辑；生成页/MCP 可直接用 |
+| Gemini（Nano Banana） | `mode=gemini` 供应商：Google 官方（同步内联 base64）与兼容中转（异步任务 + URL）都支持；宽高比、1K–8K、原生透明背景、多参考图编辑；生成页/MCP 可直接用。官方直连额外支持**分层 SVG**（`task=svg_layering`）、**图层分解**（`/layers` 页面，3–6 层，背景 JPEG + 前景 RGBA PNG，可**导出可编辑 PSD**）、**交错文本 + 多图输出**（`parts` 保序渲染）；一次请求多图、MCP 一次回全部 image content |
 | Grok（xAI） | `mode=grok` 供应商：官方 `grok-imagine-image-2.0`，同步 `b64_json`；宽高比、resolution 1k–2k、质量 auto–medium、最多 5 张参考图编辑（`<IMAGE_0>` 指代）；按张计费并回填 `costUsd` |
 | OpenRouter（聚合） | `mode=openrouter` 供应商：统一 `POST /images`，一个 key 覆盖 GPT Image / Gemini / Seedream / FLUX / Ideogram / Recraft / Qwen / 腾讯等 60+ 模型；宽高比、尺寸档、质量、格式、背景、最多 16 张参考图；成本读 `usage.cost` |
 | 视觉分析 | URL / Base64 data URL / Files API `file_id` 三种输入，1–4 张图，`detail` 按模型能力禁用，返回回答、usage、视觉 token 预估明细 |
@@ -154,11 +155,13 @@ IMAGE_API_KEY=sk-你的key
 | --- | --- | --- | --- |
 | `responses` | OpenAI Responses API | base64 | 过程图、透明背景、主模型 + 图像模型 |
 | `images` | OpenAI Images 兼容（RightAPI/RC 等） | URL（逐张异步任务） | 无透明背景 / 过程图 |
-| `gemini` | Gemini generateContent（Google 官方或兼容中转，按 base host 自动识别） | Google 内联 base64；中转 URL | 原生透明背景、宽高比 / 1K–8K 档位、多参考图；无过程图 / GIF |
+| `gemini` | Gemini generateContent（Google 官方或兼容中转，按 base host 自动识别） | Google 内联 base64；中转 URL | 原生透明背景、宽高比 / 1K–8K 档位、多参考图；无过程图 / GIF。**官方直连**另有分层 SVG、图层分解、交错图文（仅 `gemini-nano-banana-3`，1K 档默认），中转置灰 |
 | `grok` | xAI Grok Imagine（官方 Images API，同步） | `b64_json`（服务端落盘） | 宽高比 / resolution 1k–2k / 质量 auto–medium、最多 5 张参考图编辑；无透明背景 / 过程图 / GIF |
 | `openrouter` | OpenRouter 统一图像 API（聚合 60+ 模型：GPT Image / Gemini / Seedream / FLUX / Ideogram / Recraft / Qwen / 腾讯等） | b64_json 或 24h 签名 URL | 模型、宽高比、尺寸档、质量、格式、背景、最多 16 张参考图；能力随模型不同，透明背景按不支持处理 |
 
-Gemini 供应商在 `/providers` 里添加：mode 选 `gemini`，base 填主机（官方 `https://generativelanguage.googleapis.com`，不要加 `/v1`；中转填网关根地址），模型填 `gemini-nano-banana-3` 等（留空会自动探测）。生成页会切换成 Gemini 参数（宽高比 / 分辨率 / 透明背景），MCP 也可用 `provider` 指定，并支持 `aspect_ratio` / `image_size`。
+Gemini 供应商在 `/providers` 里添加：mode 选 `gemini`，base 填主机（官方 `https://generativelanguage.googleapis.com`，不要加 `/v1`；中转填网关根地址），模型填 `gemini-nano-banana-3` 等（留空会自动探测）。生成页会切换成 Gemini 参数（任务 / 思考档位 / 宽高比 / 分辨率 / 透明背景），MCP 也可用 `provider` 指定，并支持 `aspect_ratio` / `image_size` / `task` / `thinking_level` / `layer_spec`。
+
+Gemini 官方直连的高级能力：**分层 SVG** 在生成页把「Gemini 任务」切到「分层 SVG」（返回 `.svg` + 预览 PNG，文字与 `<g>` 图层可编辑）；**图层分解**在侧边栏 `/layers` 独立页面（上传 1 张图 + 2–5 个前景描述 → 3–6 层，第 1 层背景 JPEG、其余透明 PNG，支持合成预览 / 逐层下载 / 打包 ZIP / 送单层回生成页继续编辑）；**交错图文**直接用普通提示词（如「三步食谱，图文交替」），结果按 `parts` 顺序渲染、文本走 Markdown。三者都只在官方直连 + `gemini-nano-banana-3` 上开放，中转供应商入口自动置灰。
 
 Grok 供应商在 `/providers` 添加：mode 选 `grok`，base 填 `https://api.x.ai/v1`，key 填 xAI Console 的 `XAI_API_KEY`，模型填 `grok-imagine-image-2.0`（留空自动探测）。生成页会切换成 Grok 参数（宽高比 / resolution / 质量），参考图编辑最多 5 张（多图时提示词用 `<IMAGE_0>`、`<IMAGE_1>` 指代）；不支持透明背景，因此表情包会置灰。
 
@@ -227,7 +230,7 @@ claude mcp add --transport http pixsmith http://127.0.0.1:3100/api/mcp \
 ```text
 src/
   app/                        Next.js App Router
-    (studio)/                 需登录的页面：generate / providers / stickers / analyze / calculator / tokens / history
+    (studio)/                 需登录的页面：generate / layers / providers / stickers / analyze / calculator / tokens / history
     login/                    登录页
     api/
       generate/               生成/编辑，SSE；按供应商走 responses / images / gemini / grok / openrouter
@@ -244,10 +247,11 @@ src/
     providers.ts capabilities.ts  供应商注册表、在线探测、自动选择、能力判定
     openai.ts requests.ts     调用封装与请求构造（前后端共用）
     images-api.ts             OpenAI Images 兼容（异步任务 + 轮询 + URL 落盘）
-    gemini-api.ts             Gemini（Google 同步 inlineData / 中转 async + URL）
+    gemini-api.ts             Gemini（Google 同步 inlineData / 中转 async + URL）；多图 parts 规范、签名剥离
     grok-api.ts               Grok（xAI 同步 b64_json）
     openrouter-api.ts         OpenRouter 统一图像 API（b64_json / 签名 URL）
-    vision-tokens.ts pricing.ts   文档公式与计费
+    vision-tokens.ts pricing.ts   文档公式与计费（Gemini 图像/文本+思考单价）
+    components/ResultParts  Markdown  有序图文块渲染（交错图文 / 分层 SVG / 图层）
     mcp.ts                    MCP 协议与工具实现
     stickers.ts sticker-sheet.ts png.ts zip.ts   表情包生成、切图、打包
     skills/meme-sticker.ts    MemeSticker 技能流水线
@@ -272,7 +276,8 @@ npm run check:tokens   # 用文档示例校验 token 公式（1229 / 3000 / 2458
 npm run test:images    # Images 兼容模式端到端自测（本地 mock 中转 + 独立 dev server）
 npm run test:providers # 多供应商端到端自测（在线探测/自动选择/指定供应商/MCP/表情包）
 npm run test:providers-crud # 供应商 SQLite CRUD 端到端自测（增删改查/排序/测试/密钥落库与掩码）
-npm run test:gemini    # Gemini 供应商端到端自测（relay 异步任务 / inline_data / MCP / 供应商管理）
+npm run test:gemini    # Gemini 端到端自测（relay 异步任务 / 官方直连多图 / 分层 SVG / 图层分解 / 交错图文 / 能力门控）
+npm run test:psd       # PSD 写出器自检（图层/通道/RLE/合成像素，解析回来逐项校验）
 npm run test:grok      # Grok（xAI）供应商端到端自测（同步 b64_json / 单图与多图编辑 / MCP / 能力置灰）
 npm run test:openrouter # OpenRouter 聚合供应商端到端自测（/images/models 探测、/images 生成与 input_references 编辑、MCP、CRUD、能力置灰）
 npm run test:token-scope # MCP 令牌供应商授权端到端自测（白名单/全空/不限制、list_models 收窄、provider_not_allowed、PATCH 生效）
@@ -292,6 +297,8 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | 多供应商 | 本地 mock E2E：供应商在线探测、离线跳过与自动选择、显式指定（五种协议各一轮）、未知/离线供应商报错、MCP `provider` 参数、表情包自动选在线透明供应商，全部通过 |
 | 供应商 SQLite CRUD | mock E2E：空库种子导入、创建/修改（key 留空不覆盖）/禁用/排序/连通性测试/删除、key 真正写入 SQLite 且接口只回掩码、CRUD 后 `/api/models` 与生成链路生效，全部通过；浏览器实测表单新增成功 |
 | Gemini（Nano Banana 3，真实 key） | Google 官方：1:1/16:9 1K 出图约 8–11s，返回内联 base64；`background: transparent` 得到 1344×756 RGBA 透明 PNG；`inline_data` 参考图编辑正常；MCP `generate_image` + `aspect_ratio/image_size` 正常；中转 flavor 的 E2E（async 任务 + URL）全绿 |
+| Gemini 高级能力（真实 key，2026-12-10） | 分层 SVG 1K/3:4：50.6s，返回 689KB `image/svg+xml` + 1200P 预览 PNG，SVG 内含 2 个 `<text>`/7 个 `<g>`/1 个嵌入光栅；图层分解 1K/3 层：30.5s，背景 JPEG + 2 张 RGBA PNG（透明像素 86.6% / 92.8%），全画布对齐；交错图文 1K：13.6s，text→image×3 交错返回；三项合计约 $0.38；响应里 0.4–1.4MB 的 `thoughtSignature` 与内部 toolCall 已按设计剥离入库 |
+| PSD 导出（纯前端编码器） | 图层分解结果在浏览器里导出 `.psd`（8BPS，图层通道 RLE）：自检脚本解析回来验证图层名（luni 中文）、alpha/色彩通道、合成像素；PIL 打开校验 8×8 合成图 (0,0)=背景红、(2,2)=前景绿；mock 端到端导出 3 层 PSD 头为 `8BPS` |
 | 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、Images 下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
 | Grok（xAI，真实 key） | 官方 `grok-imagine-image-2.0`：文生图 16:9/1k 约 10s、编辑（data URL 参考图）约 15s，均返回 b64_json 并落盘；app API 与 MCP `generate_image` 实测通过（done.grok.costUsd 0.04–0.07）；错误/能力置灰 E2E 全绿 |
 | 令牌供应商授权 | mock E2E 12 组全绿：创建 `["alpha"]`/`[]`/不传三种令牌、`list_models` 收窄与 `restricted`/`allowedProviderIds`、`generate_image` 自动选授权供应商、未授权 → `provider_not_allowed`、未知 → `unknown_provider`、空授权 `no_provider`、`PATCH` 实时生效、`generate_sticker_pack` 授权过滤、吊销 401、无明文 token/key；真机用「仅 Grok」令牌实测：list_models 只回 Grok、自动生成成功（$0.04）、传 `default` 被拒 |
@@ -308,6 +315,7 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 - **MCP 认证**：静态 Bearer 令牌，未实现 OAuth 2.1；令牌等于 OpenAI 调用权限，按 agent 分别签发。
 - **Images 兼容模式**：只覆盖生成/编辑（异步任务 + 轮询），不支持透明背景、mask、过程图与 SVG；表情包工坊不可用。中转的排队、限流与耗时不受本项目控制。
 - **Gemini 模式**：Google 官方同步返回、兼容中转走任务轮询；不支持过程图 / mask / GIF，单张按 1K–8K 档位计费。表情包逐张静态模式可用（Banana 3 原生透明）；动态 GIF 与 MemeSticker 技能仍需要 Responses 供应商。
+- **Gemini 分层能力**：分层 SVG / 图层分解 / 交错图文只在**官方直连 + `gemini-nano-banana-3`** 上开放（中转走 async+URL，不传 `imageConfig.task`、不保留多图语义，入口自动置灰）；分层 SVG 单轮专用、不支持 Google 搜索接地，返回的 SVG 字体是 Google Fonts 外链；图层分解实测 30s+（2K/多层可能数分钟），SSE 带 15s 心跳防断流；三项能力默认 1K 档。
 - **Grok 模式**：官方 Images API 同步返回；无透明背景 / 过程图 / mask / GIF，编辑最多 5 张参考图且不支持 `file_id`；官方结果 URL 有防盗链，本项目统一用 `b64_json` 落盘。仅按张计费（`1k` / `1.5k` / `2k`），4K/8K 档位不适用。
 - **OpenRouter 模式**：能力随所选模型差异很大（参考图数量、尺寸档、是否支持透明），本项目保守按「不支持透明」处理；需账户余额（图像模型无免费档），没有真实 key 时只用 mock E2E 验证过。
 - **局域网访问**：默认绑 `0.0.0.0`，请改掉默认密码，不要直接暴露公网。

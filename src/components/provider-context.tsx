@@ -14,6 +14,12 @@ export interface StudioProviderSupports {
   fileIdRefs: boolean;
   mask: boolean;
   svg: boolean;
+  /** 分层 SVG（仅 Gemini 官方直连） */
+  svgLayering?: boolean;
+  /** 图层分解（仅 Gemini 官方直连） */
+  layerDecomposition?: boolean;
+  /** 交错图文输出（仅 Gemini 官方直连） */
+  interleavedText?: boolean;
 }
 
 export interface StudioProviderInfo {

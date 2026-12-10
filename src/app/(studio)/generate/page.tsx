@@ -28,8 +28,9 @@ import {
   type GeneratePayload,
   type ImageRef,
 } from "@/lib/requests";
-import { DEFAULT_IMAGE_PRICES, imageGenCost, int, usd, type ImagePrices, type UsageLike } from "@/lib/pricing";
+import { DEFAULT_IMAGE_PRICES, GEMINI_IMAGE_PRICES, imageGenCost, int, usd, type ImagePrices, type UsageLike } from "@/lib/pricing";
 import { useStudioProvider } from "@/components/provider-context";
+import { ResultParts, type ResultPart } from "@/components/ResultParts";
 import CodeTabs from "./CodeTabs";
 import ErrorPanel, { CopyButton, type UiError } from "./ErrorPanel";
 
@@ -37,6 +38,20 @@ const DEFAULT_MODEL = "gpt-6.2-astra";
 const NEXT_IMAGE_HOST = "gpt-image-2.6-sunburst";
 const GEMINI_FALLBACK_MODELS = ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "nano-banana-pro-preview"];
 const GROK_FALLBACK_MODELS = ["grok-imagine-image-2.0", "grok-imagine-image"];
+/** 生成页可选的 Gemini 任务：图层分解在独立页面（/layers） */
+const GEMINI_TASK_OPTIONS = [
+  { value: "auto", label: "标准出图 / 编辑" },
+  { value: "svg_layering", label: "分层 SVG（可编辑）" },
+] as const;
+const GEMINI_THINKING_OPTIONS = [
+  { value: "minimal", label: "minimal（最快）" },
+  { value: "medium", label: "medium（默认）" },
+  { value: "high", label: "high（复杂排版/分层）" },
+] as const;
+/** 分层能力只验证过 nano-banana-3 */
+function modelSupportsGeminiTask(model: string): boolean {
+  return /nano-banana-3/i.test(model);
+}
 const OPENROUTER_FALLBACK_MODELS = [
   "openai/gpt-image-2.6-sunburst",
   "bytedance-seed/seedream-4.5",
@@ -90,8 +105,12 @@ interface GenResult {
   taskId?: string | null;
   /** 产生这张图的供应商（SSE done 事件返回） */
   provider?: { id?: string; label?: string; mode?: string } | null;
-  /** Gemini 模式：服务端解析/回填的宽高比与分辨率 */
-  gemini?: { aspectRatio?: string | null; imageSize?: string | null } | null;
+  /** Gemini 模式：服务端解析/回填的宽高比、分辨率与任务 */
+  gemini?: { aspectRatio?: string | null; imageSize?: string | null; task?: string | null; layers?: number | null } | null;
+  /** 一次请求可能返回多张图（图层分解 / 分组 SVG / 交错图文） */
+  assets?: Array<{ id: string; url: string; mime: string }> | null;
+  /** 有序图文块：交错图文按此顺序渲染文本与图片 */
+  parts?: ResultPart[] | null;
   /** Grok 模式：服务端回填的宽高比/分辨率/质量与费用 */
   grok?: {
     aspectRatio?: string | null;
@@ -123,6 +142,10 @@ interface GenParams {
   aspectRatio?: string;
   /** Gemini：分辨率档位（GEMINI_IMAGE_SIZES） */
   imageSize?: string;
+  /** Gemini：任务（auto / svg_layering；layer_decomposition 在独立页面） */
+  task?: "auto" | "svg_layering" | "layer_decomposition";
+  /** Gemini：思考档位 */
+  thinkingLevel?: "minimal" | "medium" | "high";
   /** Grok：分辨率（XAI_RESOLUTIONS） */
   resolution?: string;
   frameCount?: number;
@@ -331,11 +354,15 @@ export default function GeneratePage() {
       if (!p.aspectRatio || !(GEMINI_ASPECT_RATIOS as readonly string[]).includes(p.aspectRatio)) {
         patch.aspectRatio = "1:1";
       }
-      if (!p.imageSize || !(GEMINI_IMAGE_SIZES as readonly string[]).includes(p.imageSize)) patch.imageSize = "2K";
+      // 分层 SVG 默认 1K（实测可用；成本约为 2K 的 2/3）。标准出图维持 2K。
+      const fallbackSize = p.task === "svg_layering" ? "1K" : "2K";
+      if (!p.imageSize || !(GEMINI_IMAGE_SIZES as readonly string[]).includes(p.imageSize)) patch.imageSize = fallbackSize;
       if (p.background !== "auto" && p.background !== "transparent") patch.background = "auto";
+      // 不支持分层能力的供应商（兼容中转）：把任务退回标准出图
+      if (p.task && p.task !== "auto" && !selectedProvider?.supports?.svgLayering) patch.task = "auto";
       return Object.keys(patch).length > 0 ? { ...p, ...patch } : p;
     });
-  }, [selectedProvider?.mode]);
+  }, [selectedProvider?.mode, selectedProvider?.supports?.svgLayering]);
 
   // ---------- Grok 模式：补齐并校验 aspectRatio / resolution / quality ----------
   useEffect(() => {
@@ -694,21 +721,44 @@ export default function GeneratePage() {
         }
 
         // 把历史里的输出图直接显示在结果区，方便“复现”时对照
-        const outputAsset = data.assets.find((a) => a.role === "output");
+        const outputAssets = data.assets
+          .filter((a) => a.role === "output")
+          .map((a) => ({ id: a.id, url: `/api/assets/${a.id}`, mime: a.mime }));
         const outputCall = ((data.response?.output as Array<Record<string, unknown>> | undefined) ?? []).find(
           (item) => item.type === "image_generation_call",
         );
-        if (outputAsset) {
+        if (outputAssets.length > 0) {
+          // Gemini 历史里存了有序 parts；其它协议按输出资产顺序回放
+          const storedParts = (data.response?.parts as Array<Record<string, unknown>> | undefined) ?? [];
+          const parts: ResultPart[] =
+            storedParts.length > 0
+              ? storedParts.map((p) =>
+                  p.type === "text"
+                    ? ({ kind: "text", text: String(p.text ?? "") } as ResultPart)
+                    : ({
+                        kind: "image",
+                        url: String(p.url ?? `/api/assets/${String(p.assetId ?? "")}`),
+                        mime: (p.mimeType as string | null) ?? null,
+                        assetId: (p.assetId as string | null) ?? null,
+                      } as ResultPart),
+                )
+              : outputAssets.map((a) => ({ kind: "image", url: a.url, mime: a.mime, assetId: a.id }) as ResultPart);
           setResult({
             runId: data.run.id,
-            text: "",
-            asset: { id: outputAsset.id, url: `/api/assets/${outputAsset.id}`, mime: outputAsset.mime },
+            text: parts
+              .filter((p): p is Extract<ResultPart, { kind: "text" }> => p.kind === "text")
+              .map((p) => p.text)
+              .join("\n\n"),
+            asset: outputAssets[0],
             revisedPrompt: (outputCall?.revised_prompt as string | null) ?? null,
             size: (outputCall?.size as string | null) ?? null,
             quality: (outputCall?.quality as string | null) ?? null,
             usage: data.usage ?? null,
             status: String(outputCall?.status ?? "completed"),
             remoteUrl: null,
+            assets: outputAssets,
+            parts,
+            gemini: (data.response?.gemini as GenResult["gemini"]) ?? null,
           });
           setStatusText("已从历史载入结果");
         }
@@ -716,6 +766,42 @@ export default function GeneratePage() {
         /* 复现失败不阻塞页面 */
       }
     })();
+  }, []);
+
+  // ---------- 图层分解页交接：把选中的图层作为参考图带进来 ----------
+  useEffect(() => {
+    let pending: unknown = null;
+    try {
+      const raw = localStorage.getItem("studio.pendingRefs");
+      if (raw) {
+        localStorage.removeItem("studio.pendingRefs");
+        pending = JSON.parse(raw);
+      }
+    } catch {
+      pending = null;
+    }
+    if (!Array.isArray(pending) || pending.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      const refs: RefImage[] = [];
+      for (const id of pending.slice(0, 4)) {
+        if (typeof id !== "string" || !id) continue;
+        const res = await fetch(`/api/assets/${id}`);
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        const dataUrl = await new Promise<string>((resolve) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result));
+          r.readAsDataURL(blob);
+        });
+        const dims = await imageDims(dataUrl);
+        refs.push({ id: uid(), kind: "data", dataUrl, name: "图层素材", ...dims });
+      }
+      if (!cancelled && refs.length > 0) setImages((prev) => [...refs, ...prev].slice(0, 16));
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function addFiles(files: FileList | File[]) {
@@ -841,6 +927,19 @@ export default function GeneratePage() {
         code: "invalid_image_ref",
       });
       return;
+    }
+    if (geminiMode && (params.task ?? "auto") !== "auto") {
+      if (!selectedProvider?.supports?.svgLayering) {
+        setError({
+          message: "分层 SVG 需要 Gemini 官方直连（兼容中转不支持 imageConfig.task）",
+          code: "provider_unsupported",
+        });
+        return;
+      }
+      if (!modelSupportsGeminiTask(params.imageModel)) {
+        setError({ message: "分层能力需要 gemini-nano-banana-3 模型", code: "model_unsupported" });
+        return;
+      }
     }
     if (grokMode && images.some((img) => img.kind === "file")) {
       setError({
@@ -970,6 +1069,8 @@ export default function GeneratePage() {
               gemini: (evt.gemini as GenResult["gemini"]) ?? null,
               grok: (evt.grok as GenResult["grok"]) ?? null,
               openrouter: (evt.openrouter as GenResult["openrouter"]) ?? null,
+              assets: (evt.assets as GenResult["assets"]) ?? null,
+              parts: (evt.parts as GenResult["parts"]) ?? null,
             });
             setTaskInfo(null);
             setStatusText("完成");
@@ -1013,8 +1114,39 @@ export default function GeneratePage() {
     URL.revokeObjectURL(url);
   }
 
-  const cost = result?.usage ? imageGenCost(result.usage, prices) : null;
-  const shownImage = partial ?? result?.asset?.url ?? result?.remoteUrl ?? null;
+  /** 一次请求多张图时打包下载（复用 /api/assets/zip） */
+  async function downloadAll() {
+    const files = (result?.assets ?? []).map((a, i) => ({
+      assetId: a.id,
+      name: `${i === 0 && result?.gemini?.task === "layer_decomposition" ? "layer-0-background" : `image-${i + 1}`}`,
+    }));
+    if (files.length === 0) return;
+    const res = await fetch("/api/assets/zip", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ files, filename: `studio-${result!.runId.slice(0, 8)}` }),
+    });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `studio-${result!.runId.slice(0, 8)}.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // Gemini 用官方单价（图像 $30/M、文本+思考 $7.5/M、输入 $1.5/M）；其它供应商沿用可编辑的默认单价
+  const priceSet = geminiMode ? GEMINI_IMAGE_PRICES : prices;
+  const cost = result?.usage ? imageGenCost(result.usage, priceSet) : null;
+  // 优先按服务端返回的有序 parts 渲染（交错图文 / 分层 SVG）；旧协议回退到单图
+  const resultParts: ResultPart[] = useMemo(() => {
+    if (partial) return [{ kind: "image", url: partial }];
+    if (result?.parts && result.parts.length > 0) return result.parts;
+    const url = result?.asset?.url ?? result?.remoteUrl ?? null;
+    if (!url) return [];
+    return [{ kind: "image", url, mime: result?.asset?.mime ?? null, assetId: result?.asset?.id ?? null }];
+  }, [partial, result]);
   // 模型选项按当前供应商：provider.models / provider.mainlineModels，旧服务端回退 catalog
   const providerImageModels = selectedProvider?.models?.length
     ? selectedProvider.models
@@ -1359,6 +1491,64 @@ export default function GeneratePage() {
                 <>
                   <div className="grid-2" style={{ marginTop: 16 }}>
                     <div className="field">
+                      <label className="label" htmlFor="geminiTask">
+                        Gemini 任务 task
+                      </label>
+                      <select
+                        id="geminiTask"
+                        className="select mono"
+                        value={params.task ?? "auto"}
+                        disabled={!selectedProvider?.supports?.svgLayering}
+                        onChange={(e) => {
+                          const task = e.target.value as GenParams["task"];
+                          setParams((p) => ({
+                            ...p,
+                            task,
+                            // 分层 SVG 默认 1K，标准出图回到 2K
+                            imageSize: task === "svg_layering" ? "1K" : "2K",
+                          }));
+                        }}
+                      >
+                        {GEMINI_TASK_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="hint">
+                        {selectedProvider?.supports?.svgLayering
+                          ? "分层 SVG 返回 image/svg+xml + 预览 PNG，文字与图层可编辑；需要 nano-banana-3。图层分解在独立页面「图层分解」。"
+                          : "当前供应商不支持分层 SVG：需要 Gemini 官方直连（兼容中转不支持 imageConfig.task）。"}
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="geminiThinking">
+                        思考档位 thinkingLevel
+                      </label>
+                      <select
+                        id="geminiThinking"
+                        className="select mono"
+                        value={params.thinkingLevel ?? "medium"}
+                        onChange={(e) =>
+                          setParams((p) => ({ ...p, thinkingLevel: e.target.value as GenParams["thinkingLevel"] }))
+                        }
+                      >
+                        {GEMINI_THINKING_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="hint">thinking token 照常计费；复杂排版 / 分层用 high</div>
+                    </div>
+                  </div>
+                  {params.task === "svg_layering" ? (
+                    <div className="hint" style={{ marginTop: 10 }}>
+                      分层 SVG 单轮专用：不支持多轮对话与 Google 搜索接地；返回的 SVG 会引用 Google Fonts 字体，离线打开可能字体回退。
+                    </div>
+                  ) : null}
+                  <div className="grid-2" style={{ marginTop: 16 }}>
+                    <div className="field">
                       <label className="label" htmlFor="aspectRatio">
                         宽高比 aspectRatio
                       </label>
@@ -1402,6 +1592,7 @@ export default function GeneratePage() {
                       id="geminiBackground"
                       className="select mono"
                       value={params.background === "transparent" ? "transparent" : "auto"}
+                      disabled={(params.task ?? "auto") !== "auto"}
                       onChange={(e) =>
                         setParams((p) => ({ ...p, background: e.target.value as GenParams["background"] }))
                       }
@@ -1409,7 +1600,11 @@ export default function GeneratePage() {
                       <option value="auto">auto</option>
                       <option value="transparent">transparent</option>
                     </select>
-                    <div className="hint">transparent 生成原生透明 PNG（Banana 3 支持）</div>
+                    <div className="hint">
+                      {(params.task ?? "auto") !== "auto"
+                        ? "分层任务固定按 auto 发送（图层分解的透明由各图层自带 alpha 决定）"
+                        : "transparent 生成原生透明 PNG（Banana 3 支持）"}
+                    </div>
                   </div>
                 </>
               ) : grokMode ? (
@@ -1814,6 +2009,7 @@ export default function GeneratePage() {
               <div className="hint" style={{ marginTop: 10 }}>
                 默认值取自文档公开单价（GPT-Image-2.5 档位）。文档没有给出每尺寸/每质量的输出 token 表，所以费用按真实响应的 usage
                 token 计算，属于估算。
+                {geminiMode ? " Gemini 模式使用官方固定单价：图像 $30/M、文本与思考 $7.5/M、输入 $1.5/M（不受这里编辑影响）。" : ""}
               </div>
             </div>
           </details>
@@ -1849,11 +2045,10 @@ export default function GeneratePage() {
               </div>
             </div>
             <div className="panel-body">
-              <div className="image-stage">
-                {shownImage ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={shownImage} alt={result?.revisedPrompt ?? "生成结果"} />
-                ) : (
+              {resultParts.length > 0 ? (
+                <ResultParts parts={resultParts} />
+              ) : (
+                <div className="image-stage">
                   <div className="empty" style={{ padding: 24 }}>
                     <div className="empty-icon">
                       <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4">
@@ -1864,8 +2059,8 @@ export default function GeneratePage() {
                     </div>
                     {running ? statusText || "生成中…" : "还没有结果：写提示词后点“生成图像”"}
                   </div>
-                )}
-              </div>
+                </div>
+              )}
 
               {running || partial ? (
                 <div className="row" style={{ marginTop: 12, gap: 10 }}>
@@ -1887,7 +2082,11 @@ export default function GeneratePage() {
 
               {result ? (
                 <div className="row wrap" style={{ marginTop: 14, gap: 8 }}>
-                  {result.asset ? (
+                  {(result.assets?.length ?? 0) > 1 ? (
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => void downloadAll()}>
+                      打包下载 {result.assets!.length} 张
+                    </button>
+                  ) : result.asset ? (
                     <button type="button" className="btn btn-primary btn-sm" onClick={() => void download()}>
                       下载图片
                     </button>
@@ -1901,6 +2100,11 @@ export default function GeneratePage() {
                     <a className="btn btn-sm" href={result.remoteUrl} target="_blank" rel="noreferrer">
                       在新标签页打开
                     </a>
+                  ) : null}
+                  {result.gemini?.task === "layer_decomposition" ? (
+                    <Link className="btn btn-sm" href="/layers">
+                      图层分解页
+                    </Link>
                   ) : null}
                   <button type="button" className="btn btn-sm" onClick={() => void submit()} disabled={running}>
                     再生成一次
@@ -1923,6 +2127,11 @@ export default function GeneratePage() {
                     <>
                       <span className="tag">aspectRatio: {result.gemini?.aspectRatio ?? params.aspectRatio ?? "1:1"}</span>
                       <span className="tag">imageSize: {result.gemini?.imageSize ?? params.imageSize ?? "2K"}</span>
+                      {result.gemini?.task && result.gemini.task !== "auto" ? (
+                        <span className="tag">task: {result.gemini.task}</span>
+                      ) : null}
+                      {result.gemini?.layers ? <span className="tag">{result.gemini.layers} 层</span> : null}
+                      {(result.assets?.length ?? 0) > 1 ? <span className="tag">{result.assets!.length} 张图</span> : null}
                     </>
                   ) : null}
                   {openrouterMode || result.openrouter ? (
@@ -1996,7 +2205,9 @@ export default function GeneratePage() {
                   <div className="stat">
                     <div className="stat-label">估算费用</div>
                     <div className="stat-value">{usd(cost?.usd)}</div>
-                    <div className="stat-sub">按 {usd(prices.imageOutputPerM)} / M 输出 token 折算</div>
+                    <div className="stat-sub">
+                      按 {usd(priceSet.imageOutputPerM)} / M 图像输出 token{geminiMode ? " + 文本/思考 $7.5/M" : ""} 折算
+                    </div>
                   </div>
                 </div>
 

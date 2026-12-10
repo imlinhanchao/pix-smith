@@ -256,12 +256,21 @@ const res = await fetch(\`\${BASE_URL}/v1beta/models/\${MODEL}:generateContent\`
 });
 const data = await res.json();
 
-const part = data.candidates?.[0]?.content?.parts?.find(
-  (p: Record<string, any>) => p.inlineData?.data,
+// 一次可能返回多张图（图层分解 / 分组 SVG / 交错图文），按 parts 顺序遍历；
+// 跳过 thought 中间图与内部 toolCall / toolResponse
+const parts = (data.candidates?.[0]?.content?.parts ?? []).filter(
+  (p: Record<string, any>) => !p.thought && !p.toolCall && !p.toolResponse,
 );
-if (!part) throw new Error("Gemini 没有返回图片（若是兼容中转，结果在 parts[].text 的 URL 里）");
+const images = parts.filter((p: Record<string, any>) => p.inlineData?.data);
+const texts = parts.filter((p: Record<string, any>) => typeof p.text === "string" && !/^https?:\\/\\//i.test(p.text.trim()));
+if (images.length === 0) throw new Error("Gemini 没有返回内联图片（若是兼容中转，结果在 parts[].text 的 URL 里）");
 
-fs.writeFileSync("output.png", Buffer.from(part.inlineData.data, "base64"));`;
+images.forEach((part: Record<string, any>, i: number) => {
+  const mime = String(part.inlineData.mimeType ?? "image/png");
+  const ext = mime.includes("svg") ? "svg" : mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : "png";
+  fs.writeFileSync(\`output-\${i + 1}.\${ext}\`, Buffer.from(part.inlineData.data, "base64"));
+});
+if (texts.length > 0) console.log(texts.map((p: Record<string, any>) => p.text).join("\\n\\n"));`;
 }
 
 /** Gemini generateContent 的等价 Python */
@@ -288,13 +297,18 @@ res = requests.post(
 data = res.json()
 
 parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-inline = next((p["inlineData"] for p in parts if "inlineData" in p), None)
-if not inline:
+# 跳过 thought 中间图与内部 toolCall / toolResponse；一次可能返回多张图
+images = [p["inlineData"] for p in parts
+          if not p.get("thought") and not p.get("toolCall") and not p.get("toolResponse") and "inlineData" in p]
+if not images:
     # 兼容中转：图片 URL 在 parts[].text 里
     raise RuntimeError("Gemini 没有返回内联图片，请检查 parts[].text")
 
-with open("output.png", "wb") as f:
-    f.write(base64.b64decode(inline["data"]))`;
+for i, inline in enumerate(images):
+    mime = inline.get("mimeType", "image/png")
+    ext = "svg" if "svg" in mime else "jpg" if "jpeg" in mime else "webp" if "webp" in mime else "png"
+    with open(f"output-{i + 1}.{ext}", "wb") as f:
+        f.write(base64.b64decode(inline["data"]))`;
 }
 
 // ------------------------------------------------------------- Grok（xAI）

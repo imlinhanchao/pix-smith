@@ -300,7 +300,10 @@ export function saveAssetRecord(rec: AssetRecord): AssetRecord {
 }
 
 export function listAssets(runId: string): AssetRecord[] {
-  return getDb().prepare(`SELECT * FROM assets WHERE run_id = ? ORDER BY created_at ASC`).all(runId) as unknown as AssetRecord[];
+  // rowid 兜底：一次请求多张图（图层分解）可能同一毫秒写库，靠插入顺序保证 z 序
+  return getDb()
+    .prepare(`SELECT * FROM assets WHERE run_id = ? ORDER BY created_at ASC, rowid ASC`)
+    .all(runId) as unknown as AssetRecord[];
 }
 
 export function getAsset(id: string): AssetRecord | null {

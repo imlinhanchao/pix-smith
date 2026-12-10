@@ -33,6 +33,58 @@ export interface GenerateParams {
   imageSize?: string;
   /** Grok（xAI）专用：分辨率 "1k" | "1.5k" | "2k" */
   resolution?: string;
+  /**
+   * Gemini 专用任务：
+   * - auto：标准文生图 / 编辑（默认）
+   * - svg_layering：可编辑分层 SVG（imageConfig.task = SVG_LAYERING）
+   * - layer_decomposition：把一张输入图拆成 3–6 个全画布对齐图层（prompt 驱动）
+   */
+  task?: GeminiTask;
+  /** Gemini 专用：思考档位；分层 SVG / 图层分解建议 medium / high */
+  thinkingLevel?: GeminiThinkingLevel;
+  /** 图层分解用：前景图层描述，一行一个（背景层由服务端自动补成第 1 层） */
+  layerSpec?: string;
+}
+
+export type GeminiTask = "auto" | "svg_layering" | "layer_decomposition";
+export const GEMINI_TASKS: readonly GeminiTask[] = ["auto", "svg_layering", "layer_decomposition"];
+export const GEMINI_THINKING_LEVELS = ["minimal", "medium", "high"] as const;
+export type GeminiThinkingLevel = (typeof GEMINI_THINKING_LEVELS)[number];
+
+/**
+ * 只有 gemini-nano-banana-3 实测支持 `imageConfig.task` 与多图层输出；
+ * 其它 Nano Banana 模型（2 / 2.1 / Pro）只支持标准出图与交错图文。
+ */
+export function geminiModelSupportsTask(model: string): boolean {
+  return /nano-banana-3/i.test(model);
+}
+
+/** 图层分解：把用户填的前景描述（一行一个）拆成数组，最多 5 个（连同背景层共 6 层） */
+export function layerForegrounds(layerSpec: string | undefined): string[] {
+  return String(layerSpec ?? "")
+    .split(/\r?\n|、|;/)
+    .map((s) => s.replace(/^\s*(?:\d+[.、)]|[-*])\s*/, "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+/**
+ * 图层分解提示词：注册层（full-canvas registered layers）+ 明确背景层与前景层。
+ * 与实测通过的 prompt 结构一致（docs/plan-nano-banana-advanced.md §1）。
+ */
+export function buildLayerDecompositionPrompt(layerSpec: string | undefined, hint?: string): string {
+  const foregrounds = layerForegrounds(layerSpec);
+  const list = [
+    "the clean, fully inpainted background with every foreground subject and text removed",
+    ...foregrounds.map((s) => `${s} isolated on a transparent background`),
+  ];
+  const parts = list.map((item, i) => `(${i + 1}) ${item}`).join(", ");
+  const extra = (hint ?? "").trim();
+  return (
+    `Decompose this image into ${list.length} separate full-canvas registered layers, keeping every element at its ` +
+    `EXACT original pixel coordinates and scale (do not re-center, enlarge, or crop any layer): ${parts}.` +
+    (extra ? ` ${extra}` : "")
+  );
 }
 
 export interface GeneratePayload {
@@ -109,6 +161,11 @@ export const GEMINI_ASPECT_RATIOS = [
 export const GEMINI_IMAGE_SIZES = ["1K", "2K", "4K", "8K"] as const;
 export const DEFAULT_GEMINI_ASPECT = "1:1";
 export const DEFAULT_GEMINI_IMAGE_SIZE = "2K";
+/** 分层 SVG / 图层分解默认档位：1K（实测可用，成本约为 2K 的 2/3） */
+export const DEFAULT_GEMINI_TASK_IMAGE_SIZE = "1K";
+/** 图层分解最少/最多层数（含背景层）：文档给出 3–6 */
+export const GEMINI_LAYER_MIN = 3;
+export const GEMINI_LAYER_MAX = 6;
 
 /** Grok（xAI）宽高比（不含 auto 之外的其余值按官方枚举） */
 export const XAI_ASPECT_RATIOS = [
@@ -244,9 +301,26 @@ function dataUrlBase64(dataUrl: string): string {
  * 构造 Gemini generateContent 请求体（纯函数，前后端共用）。
  * - data URL 参考图直接内联成 inline_data
  * - http(s) URL 参考图用 file_data.file_uri 占位：服务端实际请求前会先下载并转成 inline_data
+ * - task=svg_layering 时写 imageConfig.task = "SVG_LAYERING"（v1beta）
+ * - task=layer_decomposition 时把用户描述的前景层拼成注册层提示词，并要求恰好 1 张输入图
  */
 export function buildGeminiRequest(p: GeneratePayload): Record<string, unknown> {
-  const parts: Array<Record<string, unknown>> = [{ text: p.prompt }];
+  const task: GeminiTask = p.params.task ?? "auto";
+  const progress = task !== "auto";
+
+  if (progress && !geminiModelSupportsTask(p.params.imageModel)) {
+    throw new Error("分层能力需要 gemini-nano-banana-3 模型");
+  }
+  if (task === "layer_decomposition" && p.images.length !== 1) {
+    throw new Error("图层分解需要且只需要 1 张输入图片");
+  }
+
+  const prompt =
+    task === "layer_decomposition"
+      ? buildLayerDecompositionPrompt(p.params.layerSpec)
+      : p.prompt;
+
+  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
   for (const ref of p.images) {
     if (ref.kind === "data") {
       parts.push({ inline_data: { mime_type: dataUrlMime(ref.dataUrl), data: dataUrlBase64(ref.dataUrl) } });
@@ -258,15 +332,25 @@ export function buildGeminiRequest(p: GeneratePayload): Record<string, unknown> 
   }
   const imageConfig: Record<string, unknown> = {
     aspectRatio: p.params.aspectRatio || DEFAULT_GEMINI_ASPECT,
-    imageSize: p.params.imageSize || DEFAULT_GEMINI_IMAGE_SIZE,
+    // 分层任务默认 1K：实测 1K 可用且成本约为 2K 的 2/3，耗时少得多
+    imageSize: p.params.imageSize || (progress ? DEFAULT_GEMINI_TASK_IMAGE_SIZE : DEFAULT_GEMINI_IMAGE_SIZE),
   };
-  if (p.params.background === "transparent") imageConfig.background = "transparent";
+  if (task === "svg_layering") imageConfig.task = "SVG_LAYERING";
+  // 图层分解必须不传 background（否则背景层也被强制透明）；SVG 输出由矢量图形决定背景，transparent 无意义
+  if (p.params.background === "transparent" && task === "auto") {
+    imageConfig.background = "transparent";
+  }
+  const generationConfig: Record<string, unknown> = {
+    responseModalities: ["TEXT", "IMAGE"],
+    imageConfig,
+  };
+  if (p.params.thinkingLevel) {
+    // REST / generateContent 用大写枚举值（实测 HIGH / MEDIUM 可用）
+    generationConfig.thinkingConfig = { thinkingLevel: p.params.thinkingLevel.toUpperCase() };
+  }
   return {
     contents: [{ role: "user", parts }],
-    generationConfig: {
-      responseModalities: ["TEXT", "IMAGE"],
-      imageConfig,
-    },
+    generationConfig,
   };
 }
 
