@@ -3,6 +3,7 @@
 /** 全局右上角「供应商」切换条：选择对整站生效，并显示在线状态。 */
 import Link from "next/link";
 import { useStudioProvider } from "./provider-context";
+import { providerModeLabel } from "@/lib/provider-labels";
 
 export default function ProviderSwitcher() {
   const { providers, selected, selectedId, loading, error, setSelectedId } = useStudioProvider();
@@ -33,7 +34,7 @@ export default function ProviderSwitcher() {
           {!loading && providers.length === 0 ? <option value="">没有可用供应商</option> : null}
           {providers.map((p) => (
             <option key={p.id} value={p.id}>
-              {p.label} · {p.mode} · {p.online ? "在线" : "离线"}
+              {p.label} · {providerModeLabel(p.mode)} · {p.online ? "在线" : "离线"}
             </option>
           ))}
         </select>

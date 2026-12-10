@@ -30,6 +30,7 @@ import {
   urlToName,
 } from "./client-utils";
 import { DEFAULT_MODEL, FALLBACK_MAINLINE, MAX_DATA_BYTES, MAX_FILE_BYTES, MAX_IMAGES } from "./types";
+import { providerModeLabel } from "@/lib/provider-labels";
 import type {
   AnalyzeError,
   AnalyzeResponse,
@@ -56,7 +57,7 @@ export default function AnalyzePage() {
 
   const imagesRef = useRef<ImageItem[]>([]);
 
-  // 当前供应商来自全局 header 的上下文；视觉分析只支持 Responses 供应商
+  // 当前供应商来自全局 header 的上下文；视觉分析只支持 OpenAI 供应商
   const {
     selected: provider,
     selectedId,
@@ -371,7 +372,7 @@ export default function AnalyzePage() {
     <div className="page">
       <div className="page-head">
         <div>
-          <div className="eyebrow">Vision · Responses API</div>
+          <div className="eyebrow">Vision · OpenAI</div>
           <h1 className="page-title">视觉分析</h1>
           <p className="page-sub">
             把 1–4 张图片交给主模型提问：支持图片链接、本地图片（data URL）与 Files API 上传。detail 档位与视觉 token
@@ -411,7 +412,7 @@ export default function AnalyzePage() {
         </section>
       ) : provider ? (
         <div className="hint" style={{ marginBottom: 14 }}>
-          当前供应商：<span className="mono">{provider.label} · {provider.mode}</span>
+          当前供应商：<span className="mono">{provider.label} · {providerModeLabel(provider.mode)}</span>
         </div>
       ) : null}
 

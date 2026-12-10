@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "PixSmith · 图像与视觉工作台",
-  description: "PixSmith（像素匠）：Responses API 图像生成、视觉分析、表情包工坊与 MCP 接入",
+  description: "PixSmith（像素匠）：OpenAI 图像生成、视觉分析、表情包工坊与 MCP 接入",
 };
 
 export const viewport: Viewport = {

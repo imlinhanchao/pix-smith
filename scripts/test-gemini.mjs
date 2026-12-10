@@ -713,6 +713,89 @@ async function main() {
       assert.ok(meta && typeof meta === "object", `MCP 的 text 应是 JSON：${snippet(textBlock.text)}`);
       assert.equal(meta.provider?.id, "gemini1", `MCP meta.provider.id 应为 gemini1：${snippet(meta.provider)}`);
 
+      // 高级能力 1：分层 SVG（官方直连）—— MCP 应返回 SVG + 预览 2 张 image content
+      const svgCall = await rpc("tools/call", {
+        name: "generate_image",
+        arguments: {
+          provider: "gemini-google",
+          prompt: "SVGLAYER MCP 分层海报",
+          image_model: MOCK_IMAGE_MODEL,
+          image_size: "1K",
+          aspect_ratio: "1:1",
+          task: "svg_layering",
+          thinking_level: "medium",
+        },
+      });
+      const svgResult = svgCall.json?.result;
+      assert.ok(svgResult && !svgResult.isError, `MCP 分层 SVG 应成功：${snippet(svgCall.text)}`);
+      const svgContents = Array.isArray(svgResult.content) ? svgResult.content : [];
+      const svgImages = svgContents.filter((c) => c?.type === "image");
+      assert.equal(svgImages.length, 2, `分层 SVG 应返回 2 张 image content：${snippet(svgContents.map((c) => c?.type))}`);
+      assert.ok(
+        svgImages.some((c) => c?.mimeType === "image/svg+xml"),
+        `应包含 image/svg+xml content：${snippet(svgImages.map((c) => c?.mimeType))}`,
+      );
+      const svgMeta = JSON.parse(svgContents.find((c) => c?.type === "text")?.text ?? "{}");
+      assert.equal(svgMeta.task, "svg_layering", `MCP meta.task 应为 svg_layering：${snippet(svgMeta)}`);
+      assert.equal(svgMeta.assets?.length, 2, `MCP meta.assets 应有 2 项：${snippet(svgMeta.assets)}`);
+      assert.ok(
+        Array.isArray(svgMeta.parts) && svgMeta.parts[0]?.type === "image",
+        `MCP meta.parts 应保留顺序：${snippet(svgMeta.parts)}`,
+      );
+
+      // 高级能力 2：图层分解（1 张参考图）—— 应返回 3 张图 + z 序信息，可用 get_asset 单取
+      const layerCall = await rpc("tools/call", {
+        name: "generate_image",
+        arguments: {
+          provider: "gemini-google",
+          prompt: "把这张图拆层",
+          image_model: MOCK_IMAGE_MODEL,
+          image_size: "1K",
+          aspect_ratio: "1:1",
+          task: "layer_decomposition",
+          layer_spec: "LAYERS3 红色咖啡杯\n盆栽蕨类",
+          thinking_level: "high",
+          reference_images: [{ data_url: dataUrl }],
+        },
+      });
+      const layerResult = layerCall.json?.result;
+      assert.ok(layerResult && !layerResult.isError, `MCP 图层分解应成功：${snippet(layerCall.text)}`);
+      const layerContents = Array.isArray(layerResult.content) ? layerResult.content : [];
+      assert.equal(
+        layerContents.filter((c) => c?.type === "image").length,
+        3,
+        `图层分解应返回 3 张 image content：${snippet(layerContents.map((c) => c?.type))}`,
+      );
+      const layerMeta = JSON.parse(layerContents.find((c) => c?.type === "text")?.text ?? "{}");
+      assert.equal(layerMeta.task, "layer_decomposition", `MCP meta.task 应为 layer_decomposition：${snippet(layerMeta.task)}`);
+      assert.equal(layerMeta.layers, 3, `MCP meta.layers 应为 3：${snippet(layerMeta.layers)}`);
+      assert.deepEqual(
+        (layerMeta.assets ?? []).map((a) => a.mime),
+        ["image/jpeg", "image/png", "image/png"],
+        `MCP meta.assets 应保持 z 序与 mime：${snippet(layerMeta.assets)}`,
+      );
+      const assetCall = await rpc("tools/call", {
+        name: "get_asset",
+        arguments: { asset_id: layerMeta.assets[1].assetId },
+      });
+      assert.ok(
+        (assetCall.json?.result?.content ?? []).some((c) => c?.type === "image"),
+        `get_asset 应能取回单个图层：${snippet(assetCall.text)}`,
+      );
+
+      // 高级能力 3：relay 供应商调用 task 应被明确拒绝
+      const relayTask = await rpc("tools/call", {
+        name: "generate_image",
+        arguments: { provider: "gemini1", prompt: "SVGLAYER", image_model: MOCK_IMAGE_MODEL, task: "svg_layering" },
+      });
+      const relayTaskResult = relayTask.json?.result;
+      assert.ok(relayTaskResult?.isError, `relay + task 应返回 isError：${snippet(relayTask.text)}`);
+      assert.match(
+        JSON.stringify(relayTaskResult.content ?? ""),
+        /官方直连|不支持/,
+        `relay 拒绝原因应说明需要官方直连：${snippet(relayTaskResult.content)}`,
+      );
+
       const callModels = await rpc("tools/call", { name: "list_models", arguments: {} });
       assert.ok(callModels.json?.result, `MCP list_models 没有 result：${snippet(callModels.text)}`);
       const modelsText = Array.isArray(callModels.json.result.content)
@@ -728,7 +811,7 @@ async function main() {
       const mcpGemini = mcpModels.providers.find((p) => p?.id === "gemini1");
       assert.ok(mcpGemini, `MCP list_models 应含 gemini1：${snippet(mcpModels.providers.map((p) => p?.id))}`);
       assert.equal(mcpGemini.mode, "gemini", `MCP list_models 里 gemini1.mode 应为 gemini：${snippet(mcpGemini)}`);
-      console.log("[ok] MCP：initialize / generate_image(provider=gemini1 + aspect_ratio/image_size) / list_models 暴露 mode=gemini");
+      console.log("[ok] MCP：initialize / generate_image / 分层 SVG / 图层分解 / get_asset / list_models / relay 拒绝 task");
     } finally {
       if (tokenId) {
         await request(`${APP}/api/tokens/${tokenId}`, authed({ method: "DELETE" })).catch(() => {});

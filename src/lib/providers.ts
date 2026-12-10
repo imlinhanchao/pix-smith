@@ -25,6 +25,7 @@ import {
   type ProviderRecord,
 } from "./db";
 import { ENV, setting } from "./env";
+import { providerModeLabel } from "./provider-labels";
 import { FALLBACK_IMAGE, FALLBACK_MAINLINE, sortImageIds, sortMainlineIds, splitModelIds } from "./models";
 import { OpenAIRequestError, providerFetch } from "./openai";
 
@@ -301,7 +302,7 @@ function envSeedProviders(): ImageProvider[] {
   const defaultProvider: ImageProvider = {
     id: "default",
     label:
-      setting("IMAGE_PROVIDER_DEFAULT_LABEL") || (defaultMode === "images" ? "默认（Images 兼容）" : "默认（Responses）"),
+      setting("IMAGE_PROVIDER_DEFAULT_LABEL") || (defaultMode === "images" ? "默认（RightCode 兼容）" : "默认（OpenAI）"),
     mode: defaultMode,
     base: stripSlash(defaultMode === "images" ? ENV.imageApiBase : ENV.openaiBase),
     key: defaultMode === "images" ? ENV.imageApiKey : ENV.openaiKey,
@@ -678,7 +679,7 @@ export async function selectProvider(opts: {
     }
     if (opts.requireMode && provider.mode !== opts.requireMode) {
       throw new OpenAIRequestError(400, {
-        message: `供应商 ${provider.label}（${provider.mode}）不是 ${opts.requireMode} 模式`,
+        message: `供应商 ${provider.label}（${providerModeLabel(provider.mode)}）不是 ${providerModeLabel(opts.requireMode)} 模式`,
         code: "provider_mode_mismatch",
         type: "configuration_error",
       });
@@ -691,9 +692,9 @@ export async function selectProvider(opts: {
     throw new OpenAIRequestError(400, {
       message:
         allowed !== null
-          ? `当前令牌没有可用的${opts.requireMode === "responses" ? " Responses " : ""}供应商：请在令牌授权里勾选至少一个${opts.requireMode === "responses" ? " responses 协议" : "启用的"}供应商`
+          ? `当前令牌没有可用的${opts.requireMode === "responses" ? " OpenAI " : ""}供应商：请在令牌授权里勾选至少一个${opts.requireMode === "responses" ? " OpenAI " : "启用的"}供应商`
           : opts.requireMode === "responses"
-            ? "没有可用的 Responses 供应商：表情包等需要透明背景的功能至少要配置一个启用的 responses 供应商"
+            ? "没有可用的 OpenAI 供应商：表情包等需要透明背景的功能至少要配置一个启用的 OpenAI 供应商"
             : "没有可用的生图供应商：请在 /providers 页面添加供应商",
       code: "no_provider",
       type: "configuration_error",
@@ -754,14 +755,14 @@ export async function selectTransparentProvider(opts: {
     }
     if (!supportsFor(provider.mode).transparentBackground) {
       throw new OpenAIRequestError(400, {
-        message: `供应商 ${provider.label}（${provider.mode}）不支持透明背景，不能做表情包`,
+        message: `供应商 ${provider.label}（${providerModeLabel(provider.mode)}）不支持透明背景，不能做表情包`,
         code: "provider_unsupported",
         type: "configuration_error",
       });
     }
     if (opts.noGemini && provider.mode === "gemini") {
       throw new OpenAIRequestError(400, {
-        message: `供应商 ${provider.label}（Gemini）不支持 GIF 动图，动态表情包请选择 Responses 供应商`,
+        message: `供应商 ${provider.label}（Gemini）不支持 GIF 动图，动态表情包请选择 OpenAI 供应商`,
         code: "provider_unsupported",
         type: "configuration_error",
       });
@@ -775,7 +776,7 @@ export async function selectTransparentProvider(opts: {
   if (providers.length === 0) {
     throw new OpenAIRequestError(400, {
       message: opts.noGemini
-        ? "没有可用的 Responses 供应商：动态表情包（GIF）需要 responses 模式供应商"
+        ? "没有可用的 OpenAI 供应商：动态表情包（GIF）需要 OpenAI 供应商"
         : "没有支持透明背景的供应商：表情包工坊需要 responses 或 Gemini（Nano Banana）供应商",
       code: "no_provider",
       type: "configuration_error",

@@ -395,7 +395,7 @@ export function buildImagesRequest(p: GeneratePayload): Record<string, unknown> 
     body.images = p.images.map((ref) => {
       if (ref.kind === "url") return ref.url;
       if (ref.kind === "data") return ref.dataUrl;
-      throw new Error("Images 兼容接口不支持 file_id 参考图，请改用图片 URL 或上传本地文件");
+      throw new Error("RightCode 兼容接口不支持 file_id 参考图，请改用图片 URL 或上传本地文件");
     });
   }
 

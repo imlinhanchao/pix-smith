@@ -1,3 +1,5 @@
+import { providerModeLabel } from "./provider-labels";
+
 /**
  * 供应商能力判定（前后端都可用的纯函数，不依赖 Node API）。
  * 页面据此决定某个功能是否可用；不可用时菜单与页面整体置灰。
@@ -52,14 +54,14 @@ export function providerCapabilities(provider: CapabilityProvider | null | undef
 
 /** 页面/菜单置灰时的统一提示 */
 export function unavailableReason(capability: keyof ProviderCapabilities, provider: CapabilityProvider | null | undefined): string {
-  const mode = provider?.mode ? `（${provider.mode}）` : "";
+  const mode = provider?.mode ? `（${providerModeLabel(provider.mode)}）` : "";
   switch (capability) {
     case "analyze":
-      return `当前供应商${mode}不支持视觉分析：视觉分析走 OpenAI Responses 协议，请到右上角切换到 Responses 供应商。`;
+      return `当前供应商${mode}不支持视觉分析：视觉分析走 OpenAI 协议，请到右上角切换到 OpenAI 供应商。`;
     case "transparent":
-      return `当前供应商${mode}不支持透明背景：表情包工坊需要 Responses 或 Gemini（Nano Banana）供应商。`;
+      return `当前供应商${mode}不支持透明背景：表情包工坊需要 OpenAI 或 Gemini（Nano Banana）供应商。`;
     case "animatedStickers":
-      return `当前供应商${mode}不支持 GIF / 贴纸表：动态表情包与 MemeSticker 技能需要 Responses 供应商。`;
+      return `当前供应商${mode}不支持 GIF / 贴纸表：动态表情包与 MemeSticker 技能需要 OpenAI 供应商。`;
     case "svgLayering":
       return `当前供应商${mode}不支持分层 SVG：需要 Gemini 官方直连（兼容中转不支持 imageConfig.task）。`;
     case "layerDecomposition":

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { providerModeLabel } from "@/lib/provider-labels";
 
 interface ProviderRecord {
   id: string;
@@ -489,7 +490,7 @@ export default function ProvidersPage() {
                     value={form.label}
                     maxLength={60}
                     onChange={(e) => setForm((f) => ({ ...f, label: e.target.value }))}
-                    placeholder="例如：RightAPI（Images 兼容）"
+                    placeholder="例如：RightCode"
                   />
                 </div>
 
@@ -503,8 +504,8 @@ export default function ProvidersPage() {
                     value={form.mode}
                     onChange={(e) => setForm((f) => ({ ...f, mode: e.target.value as FormState["mode"] }))}
                   >
-                    <option value="responses">Responses API（支持透明背景/过程图）</option>
-                    <option value="images">Images 兼容（RightAPI/RC，异步任务+URL）</option>
+                    <option value="responses">OpenAI（支持透明背景/过程图）</option>
+                    <option value="images">RightCode 兼容（RightAPI/RC，异步任务+URL）</option>
                     <option value="gemini">Gemini（Nano Banana）</option>
                     <option value="grok">Grok（xAI）</option>
                     <option value="openrouter">OpenRouter（聚合）</option>
@@ -714,7 +715,7 @@ export default function ProvidersPage() {
                             #{index + 1}
                           </span>
                           <strong>{p.label}</strong>
-                          <span className={modeBadgeClass(p.mode)}>{p.mode}</span>
+                          <span className={modeBadgeClass(p.mode)}>{providerModeLabel(p.mode)}</span>
                           {p.mode === "gemini" && p.geminiFlavor ? (
                             <span className="tag">{geminiFlavorLabel(p.geminiFlavor)}</span>
                           ) : null}
@@ -847,10 +848,10 @@ export default function ProvidersPage() {
                   自动选择生效顺序里第一个<b>在线</b>且<b>已启用</b>的供应商；生成页可手动指定
                 </li>
                 <li>
-                  <span className="mono">responses</span> 供应商支持透明背景/过程图；<span className="mono">images</span>{" "}
-                  兼容供应商是异步任务 + URL 结果；<span className="mono">gemini</span>（Nano Banana）走 Google{" "}
+                  <span className="mono">OpenAI</span>（<span className="mono">responses</span>）供应商支持透明背景/过程图；
+                  <span className="mono">RightCode 兼容</span>（<span className="mono">images</span>）供应商是异步任务 + URL 结果；<span className="mono">gemini</span>（Nano Banana）走 Google{" "}
                   <span className="mono">generateContent</span>，官方返回内联 base64，兼容中转可能返回 URL；
-                  <span className="mono">grok</span>（xAI）走 OpenAI Images 风格的同步接口，返回{" "}
+                  <span className="mono">grok</span>（xAI）走 OpenAI 形状的同步 Images 接口，返回{" "}
                   <span className="mono">b64_json</span>；<span className="mono">openrouter</span> 聚合 60+ 图像模型，
                   统一走 <span className="mono">/images</span> 同步接口
                 </li>

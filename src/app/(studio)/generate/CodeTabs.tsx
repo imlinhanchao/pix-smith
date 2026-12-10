@@ -141,7 +141,7 @@ export default function CodeTabs({
           </>
         ) : kind === "images" ? (
           <>
-            Images 兼容接口是异步任务：提交后轮询 <span className="mono">GET /tasks/{"{task_id}"}</span>，结果为临时 URL（由服务端下载落盘）。
+            RightCode 兼容接口是异步任务：提交后轮询 <span className="mono">GET /tasks/{"{task_id}"}</span>，结果为临时 URL（由服务端下载落盘）。
             data URL 在示例里被压缩成 <span className="mono">&lt;BASE64&gt;</span> 占位。
           </>
         ) : (

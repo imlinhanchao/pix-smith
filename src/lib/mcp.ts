@@ -121,7 +121,7 @@ export const MCP_TOOLS: McpTool[] = [
     name: "generate_image",
     title: "生成 / 编辑图像",
     description:
-      "生成/编辑图片并返回图片本身（image content）。服务端可配置多个生图供应商（Responses API、Images 兼容中转、Gemini/Nano Banana、Grok/xAI 或 OpenRouter 聚合）；传 provider 指定供应商，不传则自动选一个在线的。传 reference_images 时走编辑模式。返回 runId、实际供应商、模型改写后的提示词（Responses）、usage、aspectRatio/imageSize（Gemini）等元数据。",
+      "生成/编辑图片并返回图片本身（image content）。服务端可配置多个生图供应商（OpenAI、RightCode 兼容中转、Gemini/Nano Banana、Grok/xAI 或 OpenRouter 聚合）；传 provider 指定供应商，不传则自动选一个在线的。传 reference_images 时走编辑模式。返回 runId、实际供应商、模型改写后的提示词（OpenAI）、usage、aspectRatio/imageSize（Gemini）等元数据。",
     inputSchema: {
       type: "object",
       properties: {

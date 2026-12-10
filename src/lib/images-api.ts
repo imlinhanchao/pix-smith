@@ -119,7 +119,7 @@ export async function runImagesTask(opts: {
   const { runId, payload, provider, onProgress, signal } = opts;
   if (provider.mode !== "images") {
     throw new OpenAIRequestError(400, {
-      message: `供应商 ${provider.label} 不是 Images 兼容模式，不能走异步任务接口`,
+      message: `供应商 ${provider.label} 不是 RightCode 兼容模式，不能走异步任务接口`,
       code: "provider_mode_mismatch",
       type: "configuration_error",
     });

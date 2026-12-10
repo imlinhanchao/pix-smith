@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import CopyButton from "@/components/CopyButton";
+import { providerModeLabel } from "@/lib/provider-labels";
 
 interface TokenRow {
   id: string;
@@ -180,7 +181,7 @@ function ProviderPicker({
                 <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                   <span className="row wrap" style={{ gap: 6, alignItems: "center" }}>
                     <span className="mono small">{p.label}</span>
-                    <span className={modeBadgeClass(p.mode)}>{p.mode}</span>
+                    <span className={modeBadgeClass(p.mode)}>{providerModeLabel(p.mode)}</span>
                     {p.online ? (
                       <span className="badge badge-ok">在线{latency}</span>
                     ) : (

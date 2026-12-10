@@ -33,6 +33,7 @@ import { useStudioProvider } from "@/components/provider-context";
 import { ResultParts, type ResultPart } from "@/components/ResultParts";
 import CodeTabs from "./CodeTabs";
 import ErrorPanel, { CopyButton, type UiError } from "./ErrorPanel";
+import { providerModeLabel } from "@/lib/provider-labels";
 
 const DEFAULT_MODEL = "gpt-6.2-astra";
 const NEXT_IMAGE_HOST = "gpt-image-2.6-sunburst";
@@ -71,7 +72,7 @@ interface ModelCatalog {
   fetchedAt: string;
 }
 
-/** Images 兼容模式的异步任务状态（用于进度展示） */
+/** RightCode 兼容模式的异步任务状态（用于进度展示） */
 interface TaskInfo {
   taskId: string;
   status: string;
@@ -99,9 +100,9 @@ interface GenResult {
   quality: string | null;
   usage: UsageLike | null;
   status: string;
-  /** Images 兼容模式：上游返回的图片 URL（可能同时有 asset，asset 由服务端下载落盘） */
+  /** RightCode 兼容模式：上游返回的图片 URL（可能同时有 asset，asset 由服务端下载落盘） */
   remoteUrl?: string | null;
-  /** Images 兼容模式：异步任务 id，仅用于结果区展示 */
+  /** RightCode 兼容模式：异步任务 id，仅用于结果区展示 */
   taskId?: string | null;
   /** 产生这张图的供应商（SSE done 事件返回） */
   provider?: { id?: string; label?: string; mode?: string } | null;
@@ -332,7 +333,7 @@ export default function GeneratePage() {
     }
   }, [prices]);
 
-  // ---------- Images 兼容模式：把 Responses 专有的参数值归一化 ----------
+  // ---------- RightCode 兼容模式：把 OpenAI 专有的参数值归一化 ----------
   useEffect(() => {
     if (providerMode !== "images") return;
     setParams((p) => {
@@ -1026,7 +1027,7 @@ export default function GeneratePage() {
           if (type === "start") {
             setStatusText(imagesMode ? "任务已创建，等待轮询…" : "生成中…");
           } else if (type === "progress") {
-            // Images 兼容模式：异步任务的轮询进度（status 可能是 queued / in_progress / processing）
+            // RightCode 兼容模式：异步任务的轮询进度（status 可能是 queued / in_progress / processing）
             const status = String(evt.status ?? "");
             const progressRaw = evt.progress;
             const info: TaskInfo = {
@@ -1176,8 +1177,8 @@ export default function GeneratePage() {
                 : openrouterMode
                   ? "OpenRouter · 聚合图像模型"
                   : imagesMode
-                    ? "OpenAI Images 兼容 · 异步任务"
-                    : "Responses API · image_generation"}
+                    ? "RightCode 兼容 · 异步任务"
+                    : "OpenAI · image_generation"}
           </div>
           <h1 className="page-title">生成 / 编辑图像</h1>
           <p className="page-sub">
@@ -1407,7 +1408,7 @@ export default function GeneratePage() {
               <div className="hint" style={{ marginBottom: 16 }}>
                 供应商在右上角切换（当前：
                 <span className="mono">
-                  {selectedProvider ? `${selectedProvider.label} · ${selectedProvider.mode}` : "未选择"}
+                  {selectedProvider ? `${selectedProvider.label} · ${providerModeLabel(selectedProvider.mode)}` : "未选择"}
                 </span>
                 ）。
               </div>
@@ -1425,7 +1426,7 @@ export default function GeneratePage() {
               ) : (
                 <div className="field" style={{ marginTop: 16 }}>
                   <label className="label" htmlFor="mainline">
-                    主模型 <span className="opt">{selectedProvider?.label ?? "Responses"} 的 model</span>
+                    主模型 <span className="opt">{selectedProvider?.label ?? "OpenAI"} 的 model</span>
                   </label>
                   <select id="mainline" className="select mono" value={model} onChange={(e) => setModel(e.target.value)}>
                     {mainlineOptions.map((m) => (
@@ -2167,7 +2168,7 @@ export default function GeneratePage() {
                   {result.provider?.label ? (
                     <span className="tag">
                       供应商: {result.provider.label}
-                      {result.provider.mode ? ` · ${result.provider.mode}` : ""}
+                      {result.provider.mode ? ` · ${providerModeLabel(result.provider.mode)}` : ""}
                     </span>
                   ) : null}
                   <span className="tag">{params.imageModel}</span>
@@ -2178,7 +2179,7 @@ export default function GeneratePage() {
                   ) : openrouterMode ? (
                     <span className="tag">OpenRouter 模式</span>
                   ) : imagesMode ? (
-                    <span className="tag">Images 兼容模式</span>
+                    <span className="tag">RightCode 兼容模式</span>
                   ) : null}
                   {result.taskId ? <span className="tag mono">task {shortTaskId(result.taskId)}</span> : null}
                 </div>
@@ -2389,7 +2390,7 @@ export default function GeneratePage() {
                 </ul>
               ) : (
                 <ul className="hint" style={{ paddingLeft: 18, margin: 0, lineHeight: 1.9 }}>
-                  <li>Responses API + <span className="mono">tools:[{"{"}type:&quot;image_generation&quot;{"}"}]</span> 生成图像</li>
+                  <li>OpenAI + <span className="mono">tools:[{"{"}type:&quot;image_generation&quot;{"}"}]</span> 生成图像</li>
                   <li>图像模型放在 <span className="mono">tools[].model</span>，主模型用 <span className="mono">gpt-5</span> 及更新的主线模型</li>
                   <li>参考图走普通 <span className="mono">input_image</span>，<span className="mono">action: &quot;edit&quot;</span> 触发改图</li>
                   <li><span className="mono">partial_images</span> 流式返回过程图；每张过程图额外计入 100 个图像输出 token</li>

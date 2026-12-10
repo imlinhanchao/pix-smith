@@ -14,6 +14,7 @@ import {
   parseBatchExpressions,
   parseBatchStyles,
 } from "@/lib/sticker-presets";
+import { providerModeLabel } from "@/lib/provider-labels";
 
 interface PackItem {
   index: number;
@@ -490,7 +491,7 @@ export default function StickersPage() {
         <div className="hint" style={{ marginBottom: 18 }}>
           当前供应商：
           <span className="mono">
-            {provider.label} · {provider.mode}
+            {provider.label} · {providerModeLabel(provider.mode)}
           </span>
         </div>
       ) : null}
@@ -900,7 +901,7 @@ export default function StickersPage() {
                 {provider?.mode === "responses" ? (
                   <div className="field" style={{ marginTop: 10 }}>
                     <label className="label" htmlFor="sticker-mainline">
-                      主模型 <span className="opt">Responses 专用</span>
+                      主模型 <span className="opt">OpenAI 专用</span>
                     </label>
                     <select
                       id="sticker-mainline"
@@ -977,7 +978,7 @@ export default function StickersPage() {
             ) : blocked ? (
               <>没有可用的透明背景供应商</>
             ) : modeBlocked ? (
-              <>当前模式需要 Responses 供应商</>
+              <>当前模式需要 OpenAI 供应商</>
             ) : (
               <>{skillMode ? `用技能制作 ${total} 张贴纸` : `制作表情包（${total} 张）`}</>
             )}

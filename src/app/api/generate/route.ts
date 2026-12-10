@@ -71,7 +71,7 @@ export async function POST(req: NextRequest) {
     return fail(400, "缺少主模型（mainline model）");
   }
   if ((imagesMode || geminiMode || grokMode || openrouterMode) && images.some((img) => img?.kind === "file")) {
-    const name = geminiMode ? "Gemini" : grokMode ? "Grok" : openrouterMode ? "OpenRouter" : "Images 兼容";
+    const name = geminiMode ? "Gemini" : grokMode ? "Grok" : openrouterMode ? "OpenRouter" : "RightCode 兼容";
     return fail(400, `${name} 供应商不支持 file_id 参考图：请改用图片 URL 或上传本地文件`);
   }
   if (grokMode && images.length > 5) return fail(400, "Grok 图像编辑最多支持 5 张参考图");

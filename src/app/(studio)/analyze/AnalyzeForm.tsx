@@ -87,7 +87,7 @@ export default function AnalyzeForm({
           <p className="hint">
             {modelsSource === "fallback"
               ? "模型目录接口不可用，当前使用内置列表。"
-              : "视觉分析用 Responses API 顶层 model；图片放在 input_image 里。"}
+              : "视觉分析用 OpenAI 顶层 model；图片放在 input_image 里。"}
           </p>
         </div>
 

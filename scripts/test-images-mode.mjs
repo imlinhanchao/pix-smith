@@ -1,5 +1,5 @@
 /**
- * Images 兼容模式（RightAPI / rightapi.io rc_draw/openai）端到端自测：
+ * RightCode 兼容模式（RightAPI / rightapi.io rc_draw/openai）端到端自测：
  *  - 起一个本地 mock 中转（/v1/images/generations、/v1/images/edits、/v1/tasks/{id}）
  *  - 用 IMAGE_API_MODE=images 起 Next dev server（独立端口 3210 / 独立 SQLite）
  *  - 登录后 POST /api/generate，断言 SSE 进度、done、图片落盘、历史记录
@@ -304,7 +304,7 @@ async function main() {
     console.log("[ok] 轮询超时：按失败处理并提示");
 
     // 9) 表情包在「只有 images 供应商」时被明确拒绝
-    // 多供应商改造后，拒绝原因由「images 模式不支持」变成「没有在线的 Responses 供应商」，
+    // 多供应商改造后，拒绝原因由「images 模式不支持」变成「没有在线的 OpenAI 供应商」，
     // 仍然是 400 + 明确错误码，不会被默默送进 Images 协议。
     const stickerRes = await fetch(`${APP}/api/stickers`, authed({ method: "POST", body: JSON.stringify({ character: "橘猫", expressions: ["happy"] }) }));
     assert.equal(stickerRes.status, 400);
@@ -317,7 +317,7 @@ async function main() {
     const stickerMsg = String(stickerBody.error?.message ?? "");
     assert.ok(
       /Responses|透明|供应商/i.test(stickerMsg),
-      `拒绝原因应说明需要 Responses 供应商/透明背景，实际：${JSON.stringify(stickerMsg)}`,
+      `拒绝原因应说明需要 OpenAI 供应商/透明背景，实际：${JSON.stringify(stickerMsg)}`,
     );
     console.log(`[ok] 表情包：只有 images 供应商时明确拒绝（${stickerCode}）`);
 

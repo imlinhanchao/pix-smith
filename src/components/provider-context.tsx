@@ -79,7 +79,7 @@ function legacyProvider(data: ModelsResponse): StudioProviderInfo | null {
   const mode = api.mode === "images" ? "images" : "responses";
   return {
     ...LEGACY_PROVIDER,
-    label: mode === "images" ? "默认供应商（Images 兼容）" : "默认供应商（Responses）",
+    label: mode === "images" ? "默认供应商（RightCode 兼容）" : "默认供应商（OpenAI）",
     mode,
     base: api.base ?? "",
     supports: api.supports ?? LEGACY_PROVIDER.supports,

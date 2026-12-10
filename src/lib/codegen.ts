@@ -124,7 +124,7 @@ response = client.responses.create(
 print(response.output_text)`;
 }
 
-// ------------------------------------------------------------- Images 兼容协议
+// ------------------------------------------------------------- RightCode 兼容协议
 
 /** 把 base + path 拼成完整端点，去掉重复的斜杠 */
 export function joinEndpoint(base: string, path: string): string {
@@ -141,7 +141,7 @@ function indentedJson(body: unknown, indent: string): string {
 }
 
 /**
- * Images 兼容协议（RightAPI / RC 等）的等价 TypeScript：
+ * RightCode 兼容协议（RightAPI / RC 等）的等价 TypeScript：
  * 提交 async 任务 → 轮询 /tasks/{task_id} → 下载 data[].url。
  */
 export function toImagesTypeScript(body: unknown, base: string, path: string): string {
@@ -150,7 +150,7 @@ export function toImagesTypeScript(body: unknown, base: string, path: string): s
   const payloadJson = indentedJson(body, "  ");
   return `import fs from "node:fs";
 
-// Images 兼容接口（RightAPI / RC 等）：提交异步任务 → 轮询 task_id → 下载 URL
+// RightCode 兼容接口（RightAPI / RC 等）：提交异步任务 → 轮询 task_id → 下载 URL
 const BASE_URL = "${taskBase}";
 const API_KEY = process.env.OPENAI_API_KEY!;
 
@@ -182,7 +182,7 @@ for (const [i, item] of task.data.entries()) {
 }`;
 }
 
-/** Images 兼容协议的等价 Python（提交 + 轮询） */
+/** RightCode 兼容协议的等价 Python（提交 + 轮询） */
 export function toImagesPython(body: unknown, base: string, path: string): string {
   const endpoint = joinEndpoint(base, path);
   const taskBase = base.replace(/\/+$/, "");
@@ -193,7 +193,7 @@ export function toImagesPython(body: unknown, base: string, path: string): strin
   return `import time
 import requests
 
-# Images 兼容接口（RightAPI / RC 等）：提交异步任务 → 轮询 task_id → 下载 URL
+# RightCode 兼容接口：提交异步任务 → 轮询 task_id → 下载 URL
 BASE_URL = "${taskBase}"
 API_KEY = "sk-xxxxx"
 headers = {"Authorization": f"Bearer {API_KEY}"}
