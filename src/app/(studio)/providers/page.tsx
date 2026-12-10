@@ -691,7 +691,7 @@ export default function ProvidersPage() {
                   <div className="empty-icon" style={{ color: "var(--muted)" }}>
                     <ServerIcon size={30} />
                   </div>
-                  还没有供应商。用左侧表单添加一个，或检查 <span className="mono">.env</span> 里的旧配置是否已导入。
+                  还没有供应商。用左侧表单添加第一个：协议、base、API Key 会存进 SQLite，之后全站右上角即可切换（不再从 .env 读取供应商配置）。
                 </div>
               ) : (
                 <div className="stack" style={{ gap: 12 }}>

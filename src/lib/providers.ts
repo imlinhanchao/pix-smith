@@ -1,10 +1,9 @@
 /**
  * 多生图供应商：SQLite 存储、在线探测、自动选择、后台管理。
  *
- * 供应商配置存在 `data/app.db` 的 `providers` 表里（API Key 也在表里，仅服务端读取，
- * 接口只返回掩码）。首次启动时如果 providers 表为空，会把 `.env` 里的配置作为种子导入一次
- * （内置 default 由 OPENAI_* / IMAGE_API_* 决定，另外 IMAGE_PROVIDERS 里的 id 也会导入），
- * 之后只在管理页面/接口里维护，不再读 .env 的供应商配置。
+ * 供应商配置只存在 `data/app.db` 的 `providers` 表里（API Key 也在表里，仅服务端读取，
+ * 接口只返回掩码），由 `/providers` 页面或 `/api/providers` 维护。
+ * **不再从 `.env` 读取供应商配置，也没有首次导入**：空库启动后列表为空，需先添加供应商。
  *
  * 在线探测：GET {base}/models（带 key，3.5s 超时，60s 缓存）。2xx 视为在线；
  * 404/405/400 视为「服务在线但没实现 /models」，仍算在线（用兜底模型列表）；
@@ -12,19 +11,16 @@
  */
 import crypto from "node:crypto";
 import {
-  countProviderRecords,
   deleteProviderRecord,
-  getMeta,
   getProviderRecord,
   insertProviderRecord,
   listProviderRecords,
   nextProviderSortOrder,
   reorderProviderRecords,
-  setMeta,
   updateProviderRecord,
   type ProviderRecord,
 } from "./db";
-import { ENV, setting } from "./env";
+import { ENV } from "./env";
 import { providerModeLabel } from "./provider-labels";
 import { FALLBACK_IMAGE, FALLBACK_MAINLINE, sortImageIds, sortMainlineIds, splitModelIds } from "./models";
 import { OpenAIRequestError, providerFetch } from "./openai";
@@ -240,126 +236,10 @@ function recordToProvider(rec: ProviderRecord): ImageProvider {
   };
 }
 
-// ---------------------------------------------------------------- .env 种子
-
-/** 解析 .env 里的供应商配置（只在 providers 表首次为空时作为种子导入） */
-function envSeedProviders(): ImageProvider[] {
-  const splitList = (raw: string | undefined): string[] =>
-    (raw ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  const providerEnv = (id: string, suffix: string): string =>
-    setting(`IMAGE_PROVIDER_${id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_${suffix}`);
-  const modeOf = (raw: string, fallback: ProviderMode): ProviderMode => {
-    const v = raw.toLowerCase();
-    return v === "images" || v === "responses" || v === "gemini" || v === "grok" || v === "openrouter" ? v : fallback;
-  };
-  const idRe = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-
-  const ids = splitList(setting("IMAGE_PROVIDERS")).map((id) => id.toLowerCase());
-  const extras: ImageProvider[] = [];
-  const seen = new Set(["default"]);
-  for (const id of ids) {
-    if (id === "default" || !idRe.test(id) || seen.has(id)) continue;
-    seen.add(id);
-    const mode = modeOf(providerEnv(id, "MODE"), "responses");
-    extras.push({
-      id,
-      label: providerEnv(id, "LABEL") || id,
-      mode,
-      base: stripSlash(
-        providerEnv(id, "BASE") ||
-          (mode === "images"
-            ? ENV.imageApiBase
-            : mode === "gemini"
-              ? "https://generativelanguage.googleapis.com"
-              : mode === "grok"
-                ? "https://api.x.ai/v1"
-                : mode === "openrouter"
-                  ? "https://openrouter.ai/api/v1"
-                  : ENV.openaiBase),
-      ),
-      key:
-        providerEnv(id, "KEY") ||
-        (mode === "images"
-          ? ENV.imageApiKey
-          : mode === "gemini"
-            ? setting("GEMINI_API_KEY")
-            : mode === "grok"
-              ? setting("XAI_API_KEY")
-              : mode === "openrouter"
-                ? setting("OPENROUTER_API_KEY")
-                : ENV.openaiKey),
-      configuredModels: splitList(providerEnv(id, "MODELS")),
-      sortOrder: 0,
-      enabled: true,
-      source: "env-seed",
-    });
-  }
-
-  const defaultMode = ENV.imageApiMode;
-  const defaultProvider: ImageProvider = {
-    id: "default",
-    label:
-      setting("IMAGE_PROVIDER_DEFAULT_LABEL") || (defaultMode === "images" ? "默认（RightCode 兼容）" : "默认（OpenAI）"),
-    mode: defaultMode,
-    base: stripSlash(defaultMode === "images" ? ENV.imageApiBase : ENV.openaiBase),
-    key: defaultMode === "images" ? ENV.imageApiKey : ENV.openaiKey,
-    configuredModels: splitList(setting("IMAGE_PROVIDER_DEFAULT_MODELS")),
-    sortOrder: 0,
-    enabled: true,
-    source: "env-seed",
-  };
-
-  const ordered: ImageProvider[] = [];
-  if (!ids.includes("default")) ordered.push(defaultProvider);
-  const byId = new Map<string, ImageProvider>([[defaultProvider.id, defaultProvider]]);
-  for (const extra of extras) byId.set(extra.id, extra);
-  if (ids.includes("default")) {
-    for (const id of ids) {
-      const provider = byId.get(id);
-      if (!provider) continue;
-      ordered.push(provider);
-      byId.delete(id);
-    }
-  } else {
-    ordered.push(...extras);
-  }
-  return ordered;
-}
-
-const g = globalThis as unknown as { __providersSeeded?: boolean };
-
-/** 首次运行时把 .env 供应商一次性导入 SQLite（之后只读 DB） */
-export function ensureProvidersSeeded(): void {
-  if (g.__providersSeeded) return;
-  const providerTableEmpty = countProviderRecords() === 0;
-  const seededMarker = getMeta("providers_seeded");
-  if (seededMarker !== "1" && providerTableEmpty) {
-    const seeds = envSeedProviders();
-    seeds.forEach((seed, index) => {
-      insertProviderRecord({
-        id: seed.id,
-        label: seed.label,
-        mode: seed.mode,
-        base: seed.base,
-        apiKey: seed.key,
-        models: seed.configuredModels,
-        sortOrder: index,
-        enabled: true,
-      });
-    });
-  }
-  if (seededMarker !== "1") setMeta("providers_seeded", "1");
-  g.__providersSeeded = true;
-}
-
 // ---------------------------------------------------------------- 读取
 
 /** 启用中的供应商（顺序即自动选择优先级） */
 export function listProviders(): ImageProvider[] {
-  ensureProvidersSeeded();
   return listProviderRecords()
     .filter((rec) => rec.enabled === 1)
     .map(recordToProvider);
@@ -367,12 +247,10 @@ export function listProviders(): ImageProvider[] {
 
 /** 全部供应商（管理页面用，含禁用） */
 export function listAllProviders(): ImageProvider[] {
-  ensureProvidersSeeded();
   return listProviderRecords().map(recordToProvider);
 }
 
 export function findProvider(id: string, opts: { includeDisabled?: boolean } = {}): ImageProvider | null {
-  ensureProvidersSeeded();
   const provider = listProviders().find((p) => p.id === id);
   if (provider) return provider;
   if (opts.includeDisabled) {
@@ -694,7 +572,7 @@ export async function selectProvider(opts: {
         allowed !== null
           ? `当前令牌没有可用的${opts.requireMode === "responses" ? " OpenAI " : ""}供应商：请在令牌授权里勾选至少一个${opts.requireMode === "responses" ? " OpenAI " : "启用的"}供应商`
           : opts.requireMode === "responses"
-            ? "没有可用的 OpenAI 供应商：表情包等需要透明背景的功能至少要配置一个启用的 OpenAI 供应商"
+            ? "没有可用的 OpenAI 供应商：请先在 /providers 页面添加并启用一个 OpenAI（responses）供应商"
             : "没有可用的生图供应商：请在 /providers 页面添加供应商",
       code: "no_provider",
       type: "configuration_error",
@@ -890,14 +768,34 @@ function normalizeModels(input: unknown): string[] {
 
 /** 新建供应商（API key 写入 SQLite） */
 export function createProvider(input: Record<string, unknown>): ProviderRecord {
-  ensureProvidersSeeded();
   const label = normalizeLabel(input.label);
   const mode = normalizeMode(input.mode);
   const base = normalizeBaseForMode(normalizeBase(input.base), mode);
   const apiKey = normalizeKey(input.apiKey, true);
   const models = input.models === undefined ? [] : normalizeModels(input.models);
   const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
-  const id = `pv_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  // 可选自定义 id（自动化/测试用；Web 页面不传，默认生成 pv_xxx）
+  const requestedId = typeof input.id === "string" ? input.id.trim().toLowerCase() : "";
+  let id: string;
+  if (requestedId) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(requestedId)) {
+      throw new OpenAIRequestError(400, {
+        message: "供应商 id 只能用小写字母、数字、下划线、短横线（1–32 字符）",
+        code: "invalid_provider_id",
+        type: "invalid_request_error",
+      });
+    }
+    if (getProviderRecord(requestedId)) {
+      throw new OpenAIRequestError(409, {
+        message: `供应商 id 已存在：${requestedId}`,
+        code: "provider_id_exists",
+        type: "configuration_error",
+      });
+    }
+    id = requestedId;
+  } else {
+    id = `pv_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  }
   const rec = insertProviderRecord({
     id,
     label,
@@ -914,7 +812,6 @@ export function createProvider(input: Record<string, unknown>): ProviderRecord {
 
 /** 修改供应商；apiKey 省略或空字符串表示保持原 key 不变 */
 export function updateProvider(id: string, input: Record<string, unknown>): ProviderRecord | null {
-  ensureProvidersSeeded();
   const current = getProviderRecord(id);
   if (!current) return null;
   const patch: Parameters<typeof updateProviderRecord>[1] = {};
@@ -936,14 +833,12 @@ export function updateProvider(id: string, input: Record<string, unknown>): Prov
 }
 
 export function deleteProvider(id: string): boolean {
-  ensureProvidersSeeded();
   const removed = deleteProviderRecord(id);
   if (removed) invalidateProviderProbe(id);
   return removed;
 }
 
 export function reorderProviders(order: unknown): string[] {
-  ensureProvidersSeeded();
   const ids = Array.isArray(order) ? order.filter((id): id is string => typeof id === "string" && Boolean(id)) : [];
   if (ids.length === 0) throw invalid("order 不能为空", "invalid_provider");
   reorderProviderRecords(ids);
@@ -952,7 +847,6 @@ export function reorderProviders(order: unknown): string[] {
 
 /** 管理页「测试」：直接探测某个供应商（允许测试已禁用的） */
 export async function testProviderById(id: string): Promise<ProviderProbe | null> {
-  ensureProvidersSeeded();
   const rec = getProviderRecord(id);
   if (!rec) return null;
   return probeProvider(recordToProvider(rec), { force: true });
@@ -963,7 +857,6 @@ export async function describeProviderById(
   id: string,
   opts: { force?: boolean } = {},
 ): Promise<ProviderAdminView | null> {
-  ensureProvidersSeeded();
   const rec = getProviderRecord(id);
   if (!rec) return null;
   const provider = recordToProvider(rec);

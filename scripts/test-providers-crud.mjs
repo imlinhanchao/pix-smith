@@ -1,9 +1,9 @@
 /**
  * 供应商「SQLite 存储 + 管理接口 CRUD」端到端自测：
  *  - 起本地 mock 中转（scripts/mock-rightapi.mjs，端口 4110）
- *  - 用「空 DB + env 种子」起 Next dev（独立端口 3212 / 独立 SQLite .tmp/e2e-crud/app.db）
+ *  - 用「空 DB + 无供应商配置」起 Next dev（独立端口 3212 / 独立 SQLite .tmp/e2e-crud/app.db）
  *  - 覆盖 GET/POST/PATCH/DELETE /api/providers、PUT /api/providers/order、POST /:id/test
- *  - 覆盖种子导入（空 DB 首次启动从 env 导入）、api key 落 SQLite、接口不回传明文 key
+ *  - 覆盖空库无自动导入（供应商只能用 API 创建）、api key 落 SQLite、接口不回传明文 key
  *  - 覆盖 CRUD 之后 /api/models 与 /api/generate 同步生效（用新建供应商自己的 key 生成）
  *  - 覆盖参数校验错误码（invalid_mode / missing_key / invalid_base / 404）
  *
@@ -213,14 +213,6 @@ async function main() {
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 种子只种一个内置 default：images 模式，指向 mock（在线）
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: KEY_IMAGES,
-    // OPENAI_* 指向不可达端点；IMAGE_PROVIDERS="" 保证只导入 default
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: KEY_DEFAULT,
-    IMAGE_PROVIDERS: "",
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
     DB_PATH: ".tmp/e2e-crud/app.db",
@@ -304,45 +296,54 @@ async function main() {
       };
     }
 
-    // ---------------------------------------------------------------- 1) 种子：空 DB + env → 只有 default
+    // ---------------------------------------------------------------- 1) 空库：不再从 env 导入，用 API 创建 default
+    const emptyRes = await call("GET", "/api/providers");
+    expectStatus(emptyRes, 200, "空库 GET /api/providers");
+    assert.ok(Array.isArray(emptyRes.json?.providers), `providers 应为数组：${snippet(emptyRes.json)}`);
+    assert.equal(emptyRes.json.providers.length, 0, `空库（无 env 导入）应没有供应商：${snippet(emptyRes.json.providers)}`);
+    assert.deepEqual(emptyRes.json.order, [], `空库 order 应为空：${snippet(emptyRes.json.order)}`);
+    assert.equal(emptyRes.json.defaultProviderId, null, `空库 defaultProviderId 应为 null：${snippet(emptyRes.json.defaultProviderId)}`);
+
+    const seedCreate = await call("POST", "/api/providers", {
+      id: "default",
+      label: "Default",
+      mode: "images",
+      base: `${MOCK}/v1`,
+      apiKey: KEY_IMAGES,
+    });
+    expectStatus(seedCreate, 201, "创建 default 供应商");
+
     const seedRes = await call("GET", "/api/providers");
-    expectStatus(seedRes, 200, "种子 GET /api/providers");
+    expectStatus(seedRes, 200, "创建后 GET /api/providers");
     const seed = seedRes.json;
-    assert.ok(seed && Array.isArray(seed.providers), `providers 应为数组：${snippet(seed)}`);
-    assert.equal(
-      seed.providers.length,
-      1,
-      `空 DB 首次启动 + IMAGE_PROVIDERS="" 应只导入 default：${snippet(seed.providers.map((p) => p?.id))}`,
-    );
+    assert.equal(seed.providers.length, 1, `应只有 1 条供应商：${snippet(seed.providers.map((p) => p?.id))}`);
     const seedDefault = seed.providers[0];
-    assert.equal(seedDefault.id, "default", `种子供应商 id 应为 default：${snippet(seedDefault)}`);
-    assert.equal(seedDefault.mode, "images", `default 应继承 IMAGE_API_MODE=images：${snippet(seedDefault)}`);
-    assert.equal(seedDefault.enabled, true, `种子 default 应启用：${snippet(seedDefault)}`);
-    assert.equal(seedDefault.keySet, true, `种子 default 应有 key：${snippet(seedDefault)}`);
+    assert.equal(seedDefault.id, "default", `供应商 id 应为 default：${snippet(seedDefault)}`);
+    assert.equal(seedDefault.mode, "images", `default 应为 images 协议：${snippet(seedDefault)}`);
+    assert.equal(seedDefault.enabled, true, `default 应启用：${snippet(seedDefault)}`);
+    assert.equal(seedDefault.keySet, true, `default 应有 key：${snippet(seedDefault)}`);
     assert.ok(
       typeof seedDefault.keyMasked === "string" && seedDefault.keyMasked.length > 0,
-      `种子 default 应有 keyMasked：${snippet(seedDefault)}`,
+      `default 应有 keyMasked：${snippet(seedDefault)}`,
     );
     assert.ok(!String(seedDefault.keyMasked).includes(KEY_IMAGES), `keyMasked 不得含完整 key：${snippet(seedDefault.keyMasked)}`);
     assert.equal(seedDefault.online, true, `default 应在线（mock /v1/models）：${snippet(seedDefault)}`);
-    assert.ok(Array.isArray(seed.order) && seed.order.includes("default"), `order 应含 default：${snippet(seed.order)}`);
     assert.deepEqual(seed.order, ["default"], `只有 default 时 order 应为 [default]：${snippet(seed.order)}`);
     assert.equal(seed.defaultProviderId, "default", `defaultProviderId 应为 default：${snippet(seed.defaultProviderId)}`);
-    assertNoPlaintextKey(seed, [KEY_IMAGES, KEY_DEFAULT], "种子 /api/providers 响应");
+    assertNoPlaintextKey(seed, [KEY_IMAGES, KEY_DEFAULT], "创建后 /api/providers 响应");
     assert.equal(typeof seedDefault.createdAt, "string");
     assert.equal(typeof seedDefault.updatedAt, "string");
 
     const seedModelsRes = await call("GET", "/api/models");
-    expectStatus(seedModelsRes, 200, "种子 GET /api/models");
+    expectStatus(seedModelsRes, 200, "创建后 GET /api/models");
     const seedModels = seedModelsRes.json;
-    assert.ok(Array.isArray(seedModels?.providers), `/api/models 应有 providers：${snippet(seedModels)}`);
     const seedModelsDefault = seedModels.providers.find((p) => p?.id === "default");
     assert.ok(seedModelsDefault, `/api/models 应包含 default：${snippet(seedModels.providers.map((p) => p?.id))}`);
     assert.equal(seedModelsDefault.mode, "images");
     assert.equal(seedModelsDefault.online, true);
     assert.equal(seedModels.defaultProviderId, "default");
-    assertNoPlaintextKey(seedModels, [KEY_IMAGES, KEY_DEFAULT], "种子 /api/models 响应");
-    console.log("[ok] 种子：空 DB 首次启动只导入 default（images / 在线 / 掩码 key），接口无明文 key");
+    assertNoPlaintextKey(seedModels, [KEY_IMAGES, KEY_DEFAULT], "创建后 /api/models 响应");
+    console.log("[ok] 空库：不再从 env 导入（初始 0 条），API 创建 default 后在线/掩码 key，接口无明文 key");
 
     // ---------------------------------------------------------------- 2) 创建 responses 供应商（key 落 SQLite）
     const createRes = await call("POST", "/api/providers", {

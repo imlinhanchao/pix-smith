@@ -24,7 +24,7 @@
 
 ## 亮点
 
-- **四块工作区**：生成/编辑、视觉分析、Token 与费用估算、历史记录，外加**表情包工坊**。
+- **多个工作区**：生成/编辑、图层分解、视觉分析、Token 与费用估算、历史记录、表情包工坊、供应商管理、Agent 接入。
 - **五种供应商协议，一个右上角切换**：OpenAI、RightCode 兼容中转、Gemini/Nano Banana、Grok（xAI）、OpenRouter（聚合 60+ 模型）；供应商与 Key 存 SQLite，不支持的功能自动置灰。
 - **Gemini 高级图像能力**：分层 SVG（`imageConfig.task=SVG_LAYERING`，返回可编辑矢量 + 预览）、**图层分解**（独立页面，把一张图拆成背景 + 多个透明前景层）、**交错文本 + 多图输出**（有序 parts 渲染，文本走 Markdown）。仅 Gemini 官方直连 + `gemini-nano-banana-3`，中转自动置灰。
 - **文档对齐**：两套图像 token 公式（32×32 patch / 512 tile）、30,000 patch 硬拒、`detail` 缩放规则，全部按官方文档实现并带逐步中间结果。
@@ -59,7 +59,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | 生成 / 编辑图像 | `tools:[{type:"image_generation"}]`；参考图、`size`/`quality`/`background`/`output_format`、GIF 帧参数、`partial_images` 流式过程图；结果带 `revised_prompt`、usage、费用估算与等价代码 |
-| RightCode 兼容 | 可选 `IMAGE_API_MODE=images`：走 `/images/generations`、`/images/edits` 的异步任务（提交 → 轮询 `/tasks/{task_id}` → 下载 URL），适配 [RightAPI/RC](https://docs.rightapi.io/docs/rc_draw/openai.html) 一类中转，支持 `xhigh`/`max` 质量与 GIF |
+| RightCode 兼容 | 在 `/providers` 添加「RightCode 兼容」供应商：走 `/images/generations`、`/images/edits` 的异步任务（提交 → 轮询 `/tasks/{task_id}` → 下载 URL），适配 [RightAPI/RC](https://docs.rightapi.io/docs/rc_draw/openai.html) 一类中转，支持 `xhigh`/`max` 质量与 GIF |
 | 多供应商 | 供应商与 API Key 存 SQLite，`/providers` 页面增删改查（五种协议混用），自动探测在线；**右上角 header 全局下拉切换**，各页模型与参数联动，不支持的能力自动置灰；MCP `generate_image` 用 `provider` 参数指定，不传自动选在线 |
 | Gemini（Nano Banana） | `mode=gemini` 供应商：Google 官方（同步内联 base64）与兼容中转（异步任务 + URL）都支持；宽高比、1K–8K、原生透明背景、多参考图编辑；生成页/MCP 可直接用。官方直连额外支持**分层 SVG**（`task=svg_layering`）、**图层分解**（`/layers` 页面，3–6 层，背景 JPEG + 前景 RGBA PNG，可**导出可编辑 PSD**）、**交错文本 + 多图输出**（`parts` 保序渲染）；一次请求多图、MCP 一次回全部 image content |
 | Grok（xAI） | `mode=grok` 供应商：官方 `grok-imagine-image-2.0`，同步 `b64_json`；宽高比、resolution 1k–2k、质量 auto–medium、最多 5 张参考图编辑（`<IMAGE_0>` 指代）；按张计费并回填 `costUsd` |
@@ -73,16 +73,16 @@
 
 ## 快速开始
 
-**要求**：Node.js ≥ 22（使用内置 `node:sqlite`），以及至少一个生图供应商的 API key（OpenAI、RightAPI/RC 一类中转、Google Gemini、xAI Grok 或 OpenRouter 任选；也可以先启动再在 `/providers` 页面填）。
+**要求**：Node.js ≥ 22（使用内置 `node:sqlite`），启动后在 `/providers` 页面添加至少一个生图供应商（OpenAI、RightAPI/RC 一类中转、Google Gemini、xAI Grok 或 OpenRouter 任选）；供应商与 API Key 只存 SQLite，`.env` 里不再配置供应商。
 
 ```bash
 git clone https://github.com/imlinhanchao/pix-smith.git && cd pix-smith
 npm install
-cp .env.example .env      # 按注释填好内部变量
+cp .env.example .env      # 填好登录账号与会话密钥；供应商启动后在 /providers 页面添加
 npm run dev               # http://localhost:3100
 ```
 
-首次启动会自动创建 `data/app.db` 与 `data/images/`。浏览器打开 <http://127.0.0.1:3100>，用 `.env` 里的账号登录。
+首次启动会自动创建 `data/app.db` 与 `data/images/`，此时**还没有供应商**——登录后先到 `/providers` 页面添加一个（协议 + base + API Key，会存进 SQLite），右上角选中后即可生成。
 
 生产模式：
 
@@ -92,56 +92,50 @@ npm run build && npm start
 
 ### 环境变量
 
-| 变量 | 必填 | 说明 |
+> **供应商与 API Key 只存在 SQLite**（`/providers` 页面管理）。`.env` 只保留运行环境配置；v1 的 `OPENAI_API_KEY`、`IMAGE_API_*`、`IMAGE_PROVIDERS`、`IMAGE_PROVIDER_*`、`GEMINI/XAI/OPENROUTER_API_KEY` 已全部移除，填了也不会生效。
+
+| 变量 | 首启必填 | 说明 |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | ✅ | 服务端专用，绝不下发浏览器；兼容旧的 `KEY` 变量名 |
-| `OPENAI_API_BASE` |  | 默认 `https://api.openai.com/v1`；使用代理时改这里（**不会**读取 shell 里的 `OPENAI_BASE_URL`） |
-| `IMAGE_API_MODE` |  | `responses`（默认）或 `images`；后者启用 RightCode 兼容中转（RightAPI 等），见下节 |
-| `IMAGE_API_BASE` |  | images 模式端点，默认复用 `OPENAI_API_BASE`，例如 `https://www.rightapi.ai/v1` |
-| `IMAGE_API_KEY` |  | images 模式 key，默认复用 `OPENAI_API_KEY` |
-| `IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` |  | 异步任务轮询间隔（默认 4000ms）与整体等待上限（默认 600000ms） |
-| `IMAGE_PROVIDERS` |  | **仅首次导入用**：追加的生图供应商 id 列表（逗号分隔），顺序即初始排序；导入后请在 `/providers` 页面维护 |
-| `IMAGE_PROVIDER_<ID>_MODE` |  | 该供应商协议：`responses`（默认）/ `images` / `gemini` / `grok` / `openrouter` |
-| `IMAGE_PROVIDER_<ID>_LABEL` / `_BASE` / `_KEY` / `_MODELS` |  | 显示名 / 端点 / key / 显式图像模型列表；BASE、KEY 不填时跟随对应模式的全局配置 |
-| `GEMINI_API_KEY` |  | 可选。Gemini（Nano Banana）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
-| `XAI_API_KEY` |  | 可选。Grok（xAI）供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
-| `OPENROUTER_API_KEY` |  | 可选。OpenRouter 供应商导入时的 key 兜底；正式使用建议在 `/providers` 页面维护 |
-| `PIXSMITH_ENV_OVERRIDE` |  | `1` 时进程环境变量优先（容器/CI 只用 env 时用）；默认以 `.env` 为主 |
-| `AUTH_USERNAME` | ✅ | 登录用户名 |
-| `AUTH_PASSWORD` | ✅ | 登录密码（**部署前务必修改**） |
-| `AUTH_SECRET` | ✅ | 会话 cookie 的 HMAC 签名密钥，泄露等于泄露登录态 |
+| `AUTH_USERNAME` / `AUTH_PASSWORD` / `AUTH_SECRET` | ✅ | 登录账号、密码与会话签名密钥；`AUTH_SECRET` 泄露等于泄露登录态 |
 | `SESSION_DAYS` |  | 会话有效期，默认 7 天 |
 | `DB_PATH` / `IMAGE_DIR` |  | 默认 `data/app.db` / `data/images` |
+| `PIXSMITH_ENV_OVERRIDE` |  | `1` 时进程环境变量优先（容器/CI 只用 env 时用）；默认以 `.env` 为主 |
+| `IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` |  | 任务型接口（RightCode 兼容 / Gemini 中转）的轮询间隔（默认 4000ms）与整体超时（默认 600000ms） |
 
 > `.env`、`data/`、`.next/`、`.tmp/` 均已被 `.gitignore` 排除；仓库里只保留不含真实密钥的 [.env.example](.env.example)。
 
-**配置优先级**：`.env.local` > `.env` > 进程环境变量 —— 以 `.env` 为主。这样即使 shell / PM2 / 容器里残留了 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`IMAGE_API_*` 等变量，也不会覆盖项目配置（本项目历史上被 PM2 继承的旧 key 坑过）。如果部署环境只用环境变量（比如容器只注入 env），设置 `PIXSMITH_ENV_OVERRIDE=1` 即可让进程环境变量优先。改 `.env` 后重启服务生效。
+**配置优先级**：`.env.local` > `.env` > 进程环境变量 —— 以 `.env` 为主。这样即使 shell / PM2 / 容器里残留了 `AUTH_*`、`DB_PATH` 等变量，也不会覆盖项目配置。如果部署环境只用环境变量（比如容器只注入 env），设置 `PIXSMITH_ENV_OVERRIDE=1` 即可让进程环境变量优先。改 `.env` 后重启服务生效。
+
+### 配置都放在哪？
+
+| 配置 | 存放位置 | 怎么改 |
+| --- | --- | --- |
+| 登录账号 / 会话 / 存储路径 | `.env` | 改文件后重启 |
+| 供应商（名称、协议、base、**API Key**、模型、启用、排序） | SQLite `providers` 表 | `/providers` 页面，改完立即生效 |
+| MCP 令牌（只存 SHA-256 哈希） | SQLite `api_tokens` 表 | `/tokens` 页面创建/吊销 |
+| 生成历史、请求参数、响应 JSON、用量 | SQLite `runs` 表 | 页面自动写入；`/history` 查看/回放 |
+| 图片文件 | `data/images/`，元数据在 `assets` 表 | 自动落盘 |
+| 右上角当前供应商、费用单价 | 浏览器 localStorage | header 下拉 / 生成页「费用单价」面板 |
 
 ## RightCode 兼容（RightAPI / Right Code）
 
-默认走 OpenAI 官方接口。要用 [RightAPI 的 OpenAI 生成接口](https://docs.rightapi.io/docs/rc_draw/openai.html)（或任何 RightCode 兼容中转）时，在 `.env` 里切换：
+这是 OpenAI Images 协议形状的中转（异步任务 + URL）。**推荐在 `/providers` 页面添加**：协议选「RightCode 兼容」，base 填渠道地址（如 `https://www.rightapi.ai/v1`），key 填中转 key——不需要改 `.env`，也不用重启。
 
-```bash
-IMAGE_API_MODE=images
-IMAGE_API_BASE=https://www.rightapi.ai/v1   # 以控制台复制的渠道地址为准
-IMAGE_API_KEY=sk-你的key
-```
-
-重启后 `/generate` 改为异步任务流程：提交 `POST /images/generations`（带参考图时 `POST /images/edits`）→ 拿 `task_id` → 轮询 `GET /tasks/{task_id}` → 服务端下载结果 URL 并落盘。页面会实时显示任务进度，历史记录里保留请求、task 响应与本地图片；等价请求面板会生成对应的「提交 + 轮询」代码。
+该供应商下的 `/generate` 走异步任务流程：提交 `POST /images/generations`（带参考图时 `POST /images/edits`）→ 拿 `task_id` → 轮询 `GET /tasks/{task_id}` → 服务端下载结果 URL 并落盘。页面会实时显示任务进度，历史记录里保留请求、task 响应与本地图片；等价请求面板会生成对应的「提交 + 轮询」代码。
 
 差异与限制：
 
 - 不需要 OpenAI 的主模型，图像模型直接作为 `model` 发给接口（`gpt-image-2` / `-2.5-flare|sunburst` / `-2.6-flare|sunburst`）。
 - 结果只有临时图片 URL（本项目自动下载保存），没有流式过程图 `partial_images`。
-- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 images 供应商下会置灰**（接口层返回 `provider_unsupported`）。
-- 视觉分析、Files API、表情包仍走 `OPENAI_API_BASE` 的 OpenAI 端点；只想让生成/编辑走中转时，两套配置可以并存。
+- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 RightCode 兼容供应商下会置灰**（接口层返回 `provider_unsupported`）。
+- 视觉分析和表情包只接受 OpenAI（responses）供应商（选中其它供应商时界面置灰）；没有指定供应商的视觉分析会自动选第一个在线的 OpenAI（responses）供应商。Files API 上传也走选中的 OpenAI 供应商。
 - 中转的排队、限流、额度与耗时不受本项目控制；GIF 与 `xhigh`/`max` 大图建议调大 `IMAGE_API_TIMEOUT_MS`。
 
 ## 多供应商管理（SQLite）
 
 供应商（名称、协议、端点、**API Key**、模型、启用状态、排序）存在 `data/app.db` 的 `providers` 表里，在 **`/providers` 页面**可视化增删改查，无需改 `.env`。API Key 只服务端读取，页面上只显示掩码（如 `sk-c…abcd`）。
 
-- **首次运行**：如果 `providers` 表为空，会把 `.env` 里的供应商作为**一次性种子**导入 SQLite（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 也一并导入）。之后只在页面/接口维护，`.env` 里的 `IMAGE_PROVIDERS` / `IMAGE_PROVIDER_*` 不再生效（保留是为了兼容旧配置和空库初始化）。
+- **首次运行**：空库启动后供应商列表为空，右上角会提示「没有可用供应商」，到 `/providers` 页面添加第一个即可（协议、base、API Key 都写进 SQLite）。项目**不再从 `.env` 导入**供应商；旧版本已经导入到 `providers` 表的记录不受影响，可继续在页面维护。
 - **在线探测**（3.5 秒超时，60 秒缓存）：默认 `GET {base}/models`；Gemini 用 `GET {base}/v1beta/models`；OpenRouter 用 `GET {base}/images/models`。2xx 视为在线并缓存模型 id；400/404/405 视为在线但无模型目录（用兜底列表）；401/403/网络错误视为离线。
 - **自动选择**：不指定供应商时，取排序里第一个「启用且在线」的供应商；全部离线则报错并列出每个供应商的原因。显式指定离线供应商会直接尝试，返回真实错误；指定已禁用的会提示去启用。
 - **Web**：供应商下拉在**页面右上角 header**（全站生效，显示在线状态与延迟），生成页/分析页/表情包页都使用当前选中的供应商；切换后各页模型与参数自动联动。
@@ -178,29 +172,9 @@ OpenRouter 供应商在 `/providers` 添加：mode 选 `openrouter`，base 填 `
 
 Grok / OpenRouter / RightCode 兼容供应商都不支持透明背景，所以在它们下面「表情包」会置灰；视觉分析只有 `responses` 可用。切换右上角供应商即可恢复，无需重启。
 
-表情包页的「高级：模型」也改成了下拉：主模型取所选供应商的 `mainlineModels`（仅 responses 模式显示），图像模型取 `models`（Gemini / Grok / Images 模式下只显示图像模型）。
+表情包页的「高级：模型」也改成了下拉：主模型取所选供应商的 `mainlineModels`（仅 responses 模式显示），图像模型取 `models`（Gemini / Grok / RightCode 兼容模式下只显示图像模型）。
 
-环境变量只用于**首次导入**（可选）：
-
-```bash
-# 空库首次启动时导入的额外供应商；顺序即默认排序
-IMAGE_PROVIDERS=rightapi,openai
-IMAGE_PROVIDER_RIGHTAPI_MODE=images
-IMAGE_PROVIDER_RIGHTAPI_LABEL=RightAPI
-IMAGE_PROVIDER_RIGHTAPI_BASE=https://api.site/v1
-IMAGE_PROVIDER_RIGHTAPI_KEY=sk-...
-IMAGE_PROVIDER_OPENAI_MODE=responses
-IMAGE_PROVIDER_OPENAI_LABEL=OpenAI 官方
-# _MODE 可取 responses / images / gemini / grok / openrouter
-# _BASE/_KEY 不填时跟随对应模式的全局配置（responses→OPENAI_*，images→IMAGE_API_*，gemini→GEMINI_API_KEY，
-# grok→XAI_API_KEY，openrouter→OPENROUTER_API_KEY）
-IMAGE_PROVIDER_GEMINI_MODE=gemini
-IMAGE_PROVIDER_GEMINI_LABEL=Gemini 官方
-IMAGE_PROVIDER_GEMINI_BASE=https://generativelanguage.googleapis.com
-IMAGE_PROVIDER_GEMINI_KEY=AIza...
-```
-
-> 已经导入后想换 key / 加供应商，直接去 `/providers` 页面操作；`.env` 改动不会影响已存在的数据库记录。需要重置时删除 `providers` 表记录（或删掉 `data/app.db` 重新初始化）。
+供应商（含 API Key、模型、排序、启用状态）只在 `/providers` 页面维护：增删改查都会立即写 SQLite 并生效，不需要改 `.env` 或重启。
 
 ## 页面
 
@@ -295,16 +269,16 @@ npm run shot -- /login screenshots/login.png --fresh   # CDP 截图
 | 表情包 · MemeSticker 技能 | 2 张 3×2 表 → 12 张 512 透明 PNG，93s，0 失败 |
 | RightCode 兼容模式（RightAPI 协议） | 本地 mock 中转 E2E：文生图 / URL 与 data URL 编辑 / GIF / 提交失败 / 轮询失败 / 超时 / 历史回放 / 进度事件，全部通过 |
 | 多供应商 | 本地 mock E2E：供应商在线探测、离线跳过与自动选择、显式指定（五种协议各一轮）、未知/离线供应商报错、MCP `provider` 参数、表情包自动选在线透明供应商，全部通过 |
-| 供应商 SQLite CRUD | mock E2E：空库种子导入、创建/修改（key 留空不覆盖）/禁用/排序/连通性测试/删除、key 真正写入 SQLite 且接口只回掩码、CRUD 后 `/api/models` 与生成链路生效，全部通过；浏览器实测表单新增成功 |
+| 供应商 SQLite CRUD | mock E2E：空库无自动导入（初始 0 条，API 创建 default）、创建/修改（key 留空不覆盖）/禁用/排序/连通性测试/删除、key 真正写入 SQLite 且接口只回掩码、CRUD 后 `/api/models` 与生成链路生效，全部通过；浏览器实测表单新增成功 |
 | Gemini（Nano Banana 3，真实 key） | Google 官方：1:1/16:9 1K 出图约 8–11s，返回内联 base64；`background: transparent` 得到 1344×756 RGBA 透明 PNG；`inline_data` 参考图编辑正常；MCP `generate_image` + `aspect_ratio/image_size` 正常；中转 flavor 的 E2E（async 任务 + URL）全绿 |
 | Gemini 高级能力（真实 key，2026-12-10） | 分层 SVG 1K/3:4：50.6s，返回 689KB `image/svg+xml` + 1200P 预览 PNG，SVG 内含 2 个 `<text>`/7 个 `<g>`/1 个嵌入光栅；图层分解 1K/3 层：30.5s，背景 JPEG + 2 张 RGBA PNG（透明像素 86.6% / 92.8%），全画布对齐；交错图文 1K：13.6s，text→image×3 交错返回；三项合计约 $0.38；响应里 0.4–1.4MB 的 `thoughtSignature` 与内部 toolCall 已按设计剥离入库 |
 | PSD 导出（纯前端编码器） | 图层分解结果在浏览器里导出 `.psd`（8BPS，图层通道 RLE）：自检脚本解析回来验证图层名（luni 中文）、alpha/色彩通道、合成像素；PIL 打开校验 8×8 合成图 (0,0)=背景红、(2,2)=前景绿；mock 端到端导出 3 层 PSD 头为 `8BPS` |
-| 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、Images 下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
+| 全局供应商 + 能力置灰 | 右上角 header 切换供应商；Gemini 下视觉分析、RightCode 兼容下表情包会自动置灰菜单与页面并禁用提交；表情包「高级：模型」为主模型/图像模型下拉；浏览器实测通过 |
 | Grok（xAI，真实 key） | 官方 `grok-imagine-image-2.0`：文生图 16:9/1k 约 10s、编辑（data URL 参考图）约 15s，均返回 b64_json 并落盘；app API 与 MCP `generate_image` 实测通过（done.grok.costUsd 0.04–0.07）；错误/能力置灰 E2E 全绿 |
 | 令牌供应商授权 | mock E2E 12 组全绿：创建 `["alpha"]`/`[]`/不传三种令牌、`list_models` 收窄与 `restricted`/`allowedProviderIds`、`generate_image` 自动选授权供应商、未授权 → `provider_not_allowed`、未知 → `unknown_provider`、空授权 `no_provider`、`PATCH` 实时生效、`generate_sticker_pack` 授权过滤、吊销 401、无明文 token/key；真机用「仅 Grok」令牌实测：list_models 只回 Grok、自动生成成功（$0.04）、传 `default` 被拒 |
 | OpenRouter（mock E2E，暂无真实 key） | 9 段全绿：`/images/models` 真实探测（detail=null）、`POST /images` 全字段（含 background:auto）、`input_references` 单/多图与 file_id 拒绝、>16 张 400、探测失败回退、MCP `meta.openrouter`、providers CRUD、能力置灰、错误归一并无明文 key；获得 key 后即可在 `/providers` 启用 |
 | MCP | 握手/工具列表/生成/分析/取图/整包下载全部通过，吊销后 401 |
-| 生产构建 | 通过（7 个页面 + 22 个 API 路由） |
+| 生产构建 | 通过（页面 + API 路由全部编译） |
 
 ## 已知限制
 

@@ -208,22 +208,8 @@ async function main() {
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 内置 default：images 模式指向 mock（在线，但不用于本测试），OPENAI_* 指向不可达端点
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: KEY_IMAGES,
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: KEY_DEFAULT,
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
-
-    // OpenRouter 供应商：统一图像 API（同步 b64_json）
-    IMAGE_PROVIDERS: "or1",
-    IMAGE_PROVIDER_OR1_MODE: "openrouter",
-    IMAGE_PROVIDER_OR1_LABEL: "OpenRouter",
-    IMAGE_PROVIDER_OR1_BASE: `${MOCK}/openrouter/v1`,
-    IMAGE_PROVIDER_OR1_KEY: KEY_OPENROUTER,
-    IMAGE_PROVIDER_OR1_MODELS: `${OR_MODEL_2},${OR_MODEL}`,
 
     DB_PATH: ".tmp/e2e-openrouter/app.db",
     IMAGE_DIR: ".tmp/e2e-openrouter/images",
@@ -275,6 +261,23 @@ async function main() {
       ...init,
       headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) },
     });
+
+    // 供应商不再从 .env 导入：先建 OpenRouter 供应商
+    const seedRes = await request(
+      `${APP}/api/providers`,
+      authed({
+        method: "POST",
+        body: JSON.stringify({
+          id: "or1",
+          label: "OpenRouter",
+          mode: "openrouter",
+          base: `${MOCK}/openrouter/v1`,
+          apiKey: KEY_OPENROUTER,
+          models: [OR_MODEL_2, OR_MODEL],
+        }),
+      }),
+    );
+    assert.equal(seedRes.status, 201, `创建 OpenRouter 供应商失败：${seedRes.status} ${await seedRes.text()}`);
 
     async function postGenerate(payload, timeoutMs = 120_000) {
       const res = await request(

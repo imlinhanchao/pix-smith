@@ -1,7 +1,7 @@
 /**
  * RightCode 兼容模式（RightAPI / rightapi.io rc_draw/openai）端到端自测：
  *  - 起一个本地 mock 中转（/v1/images/generations、/v1/images/edits、/v1/tasks/{id}）
- *  - 用 IMAGE_API_MODE=images 起 Next dev server（独立端口 3210 / 独立 SQLite）
+ *  - 起 Next dev server（独立端口 3210 / 独立 SQLite），登录后创建一条 images 协议供应商
  *  - 登录后 POST /api/generate，断言 SSE 进度、done、图片落盘、历史记录
  *  - 覆盖文生图、URL 参考图编辑、data URL 参考图、GIF、提交失败、轮询失败、超时
  *
@@ -69,11 +69,6 @@ async function main() {
     ...process.env,
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
-    // 单供应商测试要清空 .env 里可能配置的额外供应商（空字符串也算显式设置）
-    IMAGE_PROVIDERS: "",
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: "test-key",
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "6000",
     DB_PATH: ".tmp/e2e-images/app.db",
@@ -123,6 +118,16 @@ async function main() {
     assert.ok(cookie, "登录没有拿到 cookie");
     const authed = (init = {}) => ({ ...init, headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) } });
 
+    // 供应商不再从 .env 导入：先建一条 images 协议供应商
+    const seedRes = await fetch(
+      `${APP}/api/providers`,
+      authed({
+        method: "POST",
+        body: JSON.stringify({ id: "default", label: "RightCode", mode: "images", base: `${MOCK}/v1`, apiKey: "test-key" }),
+      }),
+    );
+    assert.equal(seedRes.status, 201, `创建 images 供应商失败：${seedRes.status} ${await seedRes.text()}`);
+
     // 0) /api/models 暴露 imageApi 能力
     const modelsRes = await fetch(`${APP}/api/models`, authed({ method: "GET" }));
     assert.equal(modelsRes.status, 200);
@@ -130,15 +135,15 @@ async function main() {
     assert.equal(models.imageApi?.mode, "images");
     assert.equal(models.imageApi?.supports?.transparentBackground, false);
     assert.equal(models.imageApi?.generationsPath, "/images/generations");
-    // 多供应商改造：单供应商（内置 default）也有 providers 数组，且自动选择到 default
+    // 单供应商也有 providers 数组，且自动选择到 default
     assert.ok(Array.isArray(models.providers), `应暴露 providers 数组，实际：${JSON.stringify(models.providers)?.slice(0, 200)}`);
     const defaultProvider = models.providers.find((p) => p?.id === "default");
-    assert.ok(defaultProvider, `providers 里应有内置 default，实际：${JSON.stringify(models.providers?.map((p) => p?.id))}`);
+    assert.ok(defaultProvider, `providers 里应有配置的 default，实际：${JSON.stringify(models.providers?.map((p) => p?.id))}`);
     assert.equal(defaultProvider.mode, "images");
     assert.equal(defaultProvider.online, true);
     assert.equal(models.defaultProviderId, "default");
     assert.equal(models.onlineResponsesProviderId ?? null, null);
-    console.log("[ok] /api/models 暴露 images 兼容能力 + 内置 default 供应商");
+    console.log("[ok] /api/models 暴露 RightCode 兼容能力 + 配置的 default 供应商");
 
     const baseParams = {
       action: "auto",

@@ -9,8 +9,8 @@
 - 技术栈：Next.js 15 App Router + TypeScript + `node:sqlite`，单进程。
 - 端口 3100，`npm run dev` 启动；**只有 Lead 会启动 dev server / 跑 build**。
 - 你只运行 `npx tsc --noEmit` 做类型检查。不要 `next build`、不要起服务、不要 `npm install`。
-- 环境变量在 `.env`（已被 gitignore，**以 `.env` 为主**，`PIXSMITH_ENV_OVERRIDE=1` 才让进程环境变量优先）：`OPENAI_API_KEY` / `AUTH_USERNAME=admin` / `AUTH_PASSWORD`；可选的供应商种子 `IMAGE_API_*` / `IMAGE_PROVIDERS` / `IMAGE_PROVIDER_<ID>_*` / `GEMINI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY`。
-- 生图供应商与 API Key 存 SQLite（`data/app.db` 的 `providers` 表），由 `/providers` 页面或 `/api/providers` 维护；页面通过右上角全局下拉选择供应商。
+- 环境变量在 `.env`（已被 gitignore，**以 `.env` 为主**，`PIXSMITH_ENV_OVERRIDE=1` 才让进程环境变量优先）：只有运行环境配置 —— `AUTH_USERNAME` / `AUTH_PASSWORD` / `AUTH_SECRET`、`SESSION_DAYS`、`DB_PATH` / `IMAGE_DIR`、`IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS`。**供应商配置不再放 `.env`**，也没有首次导入。
+- 生图供应商与 API Key 只存 SQLite（`data/app.db` 的 `providers` 表），由 `/providers` 页面或 `/api/providers` 维护（空库启动后列表为空，需先添加）；页面通过右上角全局下拉选择供应商。
 - 登录：`/login`，会话是 httpOnly cookie。所有 `(studio)` 组下的页面默认已受保护。
 
 ## 1. 目录与文件归属

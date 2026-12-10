@@ -261,6 +261,8 @@ export default function GeneratePage() {
         : "/responses";
   const endpoint = `${base}${endpointPath}`;
   const noOnlineProvider = !providerLoading && providers.length > 0 && !providers.some((p) => p.online);
+  /** 空库（还没在 /providers 添加任何供应商） */
+  const noProviders = !providerLoading && providers.length === 0;
 
   // ---------- 初始化：模型目录、价格、历史复现 ----------
   useEffect(() => {
@@ -1226,6 +1228,15 @@ export default function GeneratePage() {
         <div className="hint" style={{ marginBottom: 18 }}>
           正在检测供应商…
         </div>
+      ) : noProviders ? (
+        <div className="row wrap" style={{ marginBottom: 18, gap: 8 }}>
+          <span className="badge badge-warn">还没有配置生图供应商</span>
+          <span className="hint">先到</span>
+          <Link className="btn btn-sm" href="/providers">
+            供应商页面
+          </Link>
+          <span className="hint">添加一个（协议 / base / API Key 存在 SQLite），再回来生成。</span>
+        </div>
       ) : providerError ? (
         <div className="row wrap" style={{ marginBottom: 18, gap: 8 }}>
           <span className="badge badge-danger">供应商检测失败</span>
@@ -2016,7 +2027,13 @@ export default function GeneratePage() {
           </details>
 
           <div className="row" style={{ gap: 10 }}>
-            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={() => void submit()} disabled={running}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              onClick={() => void submit()}
+              disabled={running || noProviders}
+            >
               {running ? (
                 <>
                   <span className="spinner" /> {statusText || "生成中…"}

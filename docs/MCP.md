@@ -43,7 +43,7 @@ HTTP 401，并带 `WWW-Authenticate: Bearer realm="pixsmith"`。`reason` 取值�
 > | `grok` | `POST /images/generations` `|` `/images/edits`，同步 `b64_json` | 传 `image_model`（如 `grok-imagine-image-2.0`） | 最多 5 张，不支持 `file_id` | `grok:{aspectRatio,resolution,quality,costUsd}` |
 > | `openrouter` | `POST /images`，同步 `b64_json` / 24h 签名 URL | 传 `image_model`（slug，如 `bytedance-seed/seedream-4.5`） | `input_references`，最多 16 张，不支持 `file_id` | `openrouter:{model,aspectRatio,size,quality,costUsd}` |
 >
-> `generate_sticker_pack` 会自动选一个**支持透明背景**的供应商（`responses` 或 `gemini`）；动态 GIF 与 MemeSticker 技能仍需要 `responses`。视觉分析固定走 `responses`（`analyze_image` 未提供 `provider`，使用 `.env` 的 OpenAI 端点）。
+> `generate_sticker_pack` 会自动选一个**支持透明背景**的供应商（`responses` 或 `gemini`）；动态 GIF 与 MemeSticker 技能仍需要 `responses`。视觉分析固定走 `responses`（`analyze_image` 可选 `provider`，不传则自动选授权范围内第一个在线的 OpenAI 供应商）。
 
 ### `generate_image` —— 生成 / 编辑图像
 

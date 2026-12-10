@@ -22,7 +22,7 @@ const APP_PORT = Number(process.env.E2E_APP_PORT ?? 3211);
 const MOCK_PORT = Number(process.env.E2E_MOCK_PORT ?? 4110);
 const APP = `http://127.0.0.1:${APP_PORT}`;
 const MOCK = `http://127.0.0.1:${MOCK_PORT}`;
-/** 故意不可达：让内置 default 与 gamma 判离线 */
+/** 故意不可达：让 default 与 gamma 判离线 */
 const OFFLINE_BASE = "http://127.0.0.1:4199/v1";
 /** 与 test-images-mode.mjs 一样的图片生成参数示例 */
 const BASE_PARAMS = {
@@ -148,29 +148,8 @@ async function main() {
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 内置 default 供应商：responses 模式，端点不可达 → 离线
-    IMAGE_API_MODE: "responses",
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: "sk-test-default",
-    IMAGE_API_KEY: "sk-test-default",
-    // 显式覆盖，避免 .env 里的真实中转配置漏进来
-    IMAGE_API_BASE: OFFLINE_BASE,
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
-    // 额外供应商：alpha（images，在线）/ beta（responses，在线）/ gamma（images，离线）
-    IMAGE_PROVIDERS: "alpha,beta,gamma",
-    IMAGE_PROVIDER_ALPHA_MODE: "images",
-    IMAGE_PROVIDER_ALPHA_LABEL: "Alpha Images",
-    IMAGE_PROVIDER_ALPHA_BASE: `${MOCK}/v1`,
-    IMAGE_PROVIDER_ALPHA_KEY: "test-key-images",
-    IMAGE_PROVIDER_BETA_MODE: "responses",
-    IMAGE_PROVIDER_BETA_LABEL: "Beta Responses",
-    IMAGE_PROVIDER_BETA_BASE: `${MOCK}/v1`,
-    IMAGE_PROVIDER_BETA_KEY: "test-key-responses",
-    IMAGE_PROVIDER_GAMMA_MODE: "images",
-    IMAGE_PROVIDER_GAMMA_LABEL: "Gamma Offline",
-    IMAGE_PROVIDER_GAMMA_BASE: OFFLINE_BASE,
-    IMAGE_PROVIDER_GAMMA_KEY: "test-key-images",
     DB_PATH: ".tmp/e2e-providers/app.db",
     IMAGE_DIR: ".tmp/e2e-providers/images",
   };
@@ -218,6 +197,17 @@ async function main() {
       .join("; ");
     assert.ok(cookie, "登录没有拿到 cookie");
     const authed = (init = {}) => ({ ...init, headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) } });
+
+    // 供应商不再从 .env 导入：按顺序建 default（离线 responses）/ alpha / beta / gamma
+    async function createProvider(spec) {
+      const res = await request(`${APP}/api/providers`, authed({ method: "POST", body: JSON.stringify(spec) }));
+      const body = await readBody(res);
+      assert.equal(res.status, 201, `创建供应商 ${spec.id} 失败：${res.status} ${snippet(body.text)}`);
+    }
+    await createProvider({ id: "default", label: "Default Responses", mode: "responses", base: OFFLINE_BASE, apiKey: "sk-test-default" });
+    await createProvider({ id: "alpha", label: "Alpha Images", mode: "images", base: `${MOCK}/v1`, apiKey: "test-key-images" });
+    await createProvider({ id: "beta", label: "Beta Responses", mode: "responses", base: `${MOCK}/v1`, apiKey: "test-key-responses" });
+    await createProvider({ id: "gamma", label: "Gamma Offline", mode: "images", base: OFFLINE_BASE, apiKey: "test-key-images" });
 
     async function postGenerate(payload, timeoutMs = 90_000) {
       const res = await request(

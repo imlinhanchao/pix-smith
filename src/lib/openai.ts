@@ -1,5 +1,3 @@
-import { ENV } from "./env";
-
 export interface OpenAIErrorInfo {
   message: string;
   type?: string | null;
@@ -17,16 +15,6 @@ export class OpenAIRequestError extends Error {
     this.name = "OpenAIRequestError";
     this.status = status;
     this.info = info;
-  }
-}
-
-export function assertKey(): void {
-  if (!ENV.hasKey()) {
-    throw new OpenAIRequestError(500, {
-      message: "服务端没有配置 OPENAI_API_KEY，请检查 .env",
-      code: "missing_api_key",
-      type: "configuration_error",
-    });
   }
 }
 
@@ -52,15 +40,6 @@ async function authedFetch(
     signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     cache: "no-store",
   });
-}
-
-/** 官方端点（Responses / Files / Models）的 fetch 包装 */
-export async function openaiFetch(
-  pathname: string,
-  init: RequestInit & { timeoutMs?: number } = {},
-): Promise<Response> {
-  assertKey();
-  return authedFetch(ENV.openaiBase, ENV.openaiKey, pathname, init);
 }
 
 /** 供应商端点：base 含 /v1（Gemini 为纯主机），key 为该供应商的 key */
@@ -151,31 +130,6 @@ export function parseOpenAIError(
 }
 
 /** 读取 JSON；非 2xx 抛归一化错误 */
-export async function openaiJson<T = unknown>(
-  pathname: string,
-  body: unknown,
-  opts: { timeoutMs?: number } = {},
-): Promise<{ data: T; requestId: string | null }> {
-  const res = await openaiFetch(pathname, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    timeoutMs: opts.timeoutMs,
-  });
-  const requestId = res.headers.get("x-request-id");
-  const text = await res.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text ? JSON.parse(text) : null;
-  } catch {
-    if (!res.ok) {
-      throw parseOpenAIError(res.status, { error: { message: text.slice(0, 500) } }, requestId);
-    }
-  }
-  if (!res.ok) throw parseOpenAIError(res.status, parsed, requestId);
-  return { data: parsed as T, requestId };
-}
-
 /** 把各类异常统一成给前端展示的结构 */
 export function errorPayload(err: unknown): {
   message: string;

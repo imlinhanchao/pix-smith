@@ -208,22 +208,8 @@ async function main() {
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 内置 default：images 模式指向 mock（在线，但不用于本测试），OPENAI_* 指向不可达端点
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: KEY_IMAGES,
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: KEY_DEFAULT,
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
-
-    // Grok 供应商：xAI 官方 Images API（同步 b64_json）
-    IMAGE_PROVIDERS: "grok1",
-    IMAGE_PROVIDER_GROK1_MODE: "grok",
-    IMAGE_PROVIDER_GROK1_LABEL: "Grok 官方",
-    IMAGE_PROVIDER_GROK1_BASE: `${MOCK}/xai/v1`,
-    IMAGE_PROVIDER_GROK1_KEY: KEY_XAI,
-    IMAGE_PROVIDER_GROK1_MODELS: GROK_IMAGE_MODEL,
 
     DB_PATH: ".tmp/e2e-grok/app.db",
     IMAGE_DIR: ".tmp/e2e-grok/images",
@@ -275,6 +261,16 @@ async function main() {
       ...init,
       headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) },
     });
+
+    // 供应商不再从 .env 导入：先建 Grok 供应商
+    const seedRes = await request(
+      `${APP}/api/providers`,
+      authed({
+        method: "POST",
+        body: JSON.stringify({ id: "grok1", label: "Grok 官方", mode: "grok", base: `${MOCK}/xai/v1`, apiKey: KEY_XAI, models: [GROK_IMAGE_MODEL] }),
+      }),
+    );
+    assert.equal(seedRes.status, 201, `创建 Grok 供应商失败：${seedRes.status} ${await seedRes.text()}`);
 
     async function postGenerate(payload, timeoutMs = 120_000) {
       const res = await request(

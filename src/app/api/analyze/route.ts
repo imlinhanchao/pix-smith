@@ -3,7 +3,7 @@ import type { NextRequest } from "next/server";
 import { fail, ok, unauthorized } from "@/lib/api";
 import { currentUser } from "@/lib/auth";
 import { completeRun, createRun, updateRunRequest } from "@/lib/db";
-import { errorPayload, openaiJson, providerJson } from "@/lib/openai";
+import { errorPayload, providerJson } from "@/lib/openai";
 import { selectProvider, type ImageProvider } from "@/lib/providers";
 import { buildAnalyzeRequest, type AnalyzePayload } from "@/lib/requests";
 import { outputRefusals, outputText } from "@/lib/response";
@@ -35,15 +35,14 @@ export async function POST(req: NextRequest) {
   if (images.length === 0) return fail(400, "请至少提供一张图片");
   if (images.length > 4) return fail(400, "一次最多分析 4 张图片");
 
-  // 视觉分析走 OpenAI Responses 协议；指定供应商时只允许 responses 模式
-  let provider: ImageProvider | null = null;
-  if (body.provider) {
-    try {
-      provider = await selectProvider({ id: body.provider, requireMode: "responses" });
-    } catch (err) {
-      const p = errorPayload(err);
-      return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
-    }
+  // 视觉分析走 OpenAI Responses 协议：指定供应商时只允许 responses 模式；
+  // 不指定则自动选第一个在线的 responses 供应商（供应商全部存在 SQLite，不再读 .env）
+  let provider: ImageProvider;
+  try {
+    provider = await selectProvider({ id: body.provider ? String(body.provider) : null, requireMode: "responses" });
+  } catch (err) {
+    const p = errorPayload(err);
+    return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
   }
 
   const runId = crypto.randomUUID();
@@ -58,7 +57,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     storedRequest = { model, prompt, note: "输入图片保存失败", error: String(err) };
   }
-  if (provider && storedRequest && typeof storedRequest === "object" && !Array.isArray(storedRequest)) {
+  if (storedRequest && typeof storedRequest === "object" && !Array.isArray(storedRequest)) {
     storedRequest = { ...(storedRequest as Record<string, unknown>), _provider: provider.id };
   }
   updateRunRequest(runId, storedRequest);
@@ -79,9 +78,9 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const { data, requestId } = provider
-      ? await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, { timeoutMs: 240_000 })
-      : await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 240_000 });
+    const { data, requestId } = await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, {
+      timeoutMs: 240_000,
+    });
 
     const text = outputText(data);
     const refusals = outputRefusals(data);

@@ -187,7 +187,7 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 
 ## 9. Images 协议兼容模式（RightAPI / Right Code）
 
-来源：<https://docs.rightapi.io/docs/rc_draw/openai.html>（OpenAI 生成）与 <https://docs.rightapi.io/docs/rc_draw/tasks.html>（任务查询），抓取于 2026-12-07。本项目通过 `IMAGE_API_MODE=images` 启用这条链路，实现见 `src/lib/images-api.ts`。
+来源：<https://docs.rightapi.io/docs/rc_draw/openai.html>（OpenAI 生成）与 <https://docs.rightapi.io/docs/rc_draw/tasks.html>（任务查询），抓取于 2026-12-07。本项目通过在 `/providers` 创建一条 `images` 协议供应商启用这条链路，实现见 `src/lib/images-api.ts`。
 
 ### 9.1 协议流程
 
@@ -216,8 +216,8 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 
 ### 9.4 本项目适配点
 
-- **配置**：`IMAGE_API_MODE=images` + `IMAGE_API_BASE`（不填复用 `OPENAI_API_BASE`）+ `IMAGE_API_KEY`（不填复用 `OPENAI_API_KEY`）；`IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` 控制轮询节奏与整体等待。
-- **只影响生成/编辑**：视觉分析（`/analyze`）与文件上传仍是 Responses/Files 协议，走 `OPENAI_API_BASE`。
+- **配置**：供应商在 `/providers` 页面创建，协议选 `images`，填 base / key；`IMAGE_API_POLL_MS` / `IMAGE_API_TIMEOUT_MS` 控制轮询节奏与整体等待。项目不再从 `.env` 读取供应商配置。
+- **只影响生成/编辑**：视觉分析（`/analyze`）与文件上传仍是 Responses/Files 协议，使用当前选中的 OpenAI（responses）供应商。
 - **UI**：隐藏主模型、action、`partial_images`、`file_id`，过滤 `svg`、禁止 `transparent`，显示 task 进度；等价请求代码切到「提交 + 轮询」示例。
 - **不支持**：透明背景与 mask 导致的表情包工坊（`/stickers`、MCP `generate_sticker_pack`）在此模式下会被明确拒绝。
 
@@ -234,14 +234,14 @@ Sources: https://developers.openai.com/api/docs/guides/image-generation#limitati
 | `openrouter` | `POST /images`（统一端点） | `b64_json` / 24h 签名 URL | `GET /images/models` |
 
 - **存储**：供应商与 API Key 存 `data/app.db` 的 `providers` 表（明文，仅服务端读取；接口只返回 `keyMasked`，如 `sk-c…abcd`）。管理接口 `GET/POST /api/providers`、`PATCH/DELETE /api/providers/:id`、`POST /api/providers/:id/test`、`PUT /api/providers/order`；页面 `/providers`。
-- **首次导入**：`providers` 表为空时，把 `.env` 里的供应商一次性导入（内置 `default` 由 `OPENAI_*` / `IMAGE_API_*` 决定，`IMAGE_PROVIDERS` 里的 id 追加；`GEMINI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` 作为对应模式的 key 兜底），并在 `app_meta.providers_seeded` 记标记；之后不再读 `.env` 的供应商配置，改配置走页面/接口。
+- **初始化**：**不再从 `.env` 导入供应商**。空库启动后供应商列表为空，直接到 `/providers` 添加（协议、base、key、模型写 SQLite）；旧版本导入过的记录保留在库里。`POST /api/providers` 支持可选自定义 `id`（自动化/测试用）。
 - **在线探测**：3.5s 超时、60s 缓存，路径按 mode 不同（上表）；2xx 在线并缓存模型 id；400/404/405 视为在线但无模型目录（用内置兜底列表）；401/403/网络错误视为离线。供应商 key/base 变更后缓存指纹自动失效。
 - **选择规则**：显式 `provider` 只做存在性/启用/模式校验后直接使用（离线也尝试，返回真实上游错误；已禁用返回 `provider_disabled`）；未指定时按 `sort_order` 取第一个启用且在线供应商，全部离线返回 `no_online_provider` 并附每个供应商的离线原因。
 - **能力矩阵**（`capabilities.ts`，Web 与 API 共用）：`generate` 全部支持；`analyze` 仅 `responses`；`transparent` 仅 `responses` / `gemini`（`supports.transparentBackground`）；`animatedStickers` 仅 `responses`。Web 侧不支持就置灰菜单与页面，API 侧对应参数会返回 `provider_mode_mismatch` / `provider_unsupported`。
 - **API**：`GET /api/models` 返回 `providers`（含 `online`、`models`、`mainlineModels`、`supports`、`geminiFlavor`）、`order`、`defaultProviderId`、`onlineResponsesProviderId`、`onlineTransparentProviderId`；`POST /api/generate`、`POST /api/analyze`、`POST /api/stickers`、`POST /api/stickers/skill` 均支持可选 `provider`。SSE `done` 按协议带 `provider` 与协议特有字段（`gemini` / `grok` / `openrouter`），历史请求 JSON 里的 `_provider`、`_model` 用于回放。
 - **Web**：右上角 header 的全局供应商下拉（`ProviderSwitcher` + `StudioProviderProvider`）对生成/分析/表情包页同时生效，选中项存 localStorage；各页模型与参数随协议联动。
 - **MCP**：`generate_image` 支持 `provider`、`aspect_ratio`、`image_size`（按协议映射）、`quality`；`list_models` 返回供应商列表与自动选择结果（不回传 API Key）。
-- **令牌授权（MCP 作用域）**：`api_tokens` 表新增 `provider_ids`（JSON 数组；`NULL` = 全部供应商）。`POST /api/tokens` / `PATCH /api/tokens/:id` 接受 `providers: string[] | null`（未知 id → 400 `unknown_provider`；`[]` = 不允许任何供应商）。MCP 路由把令牌的授权集合传给 `handleMcpMessage(raw, { providerIds })`，`describeProviders` / `selectProvider` / `selectTransparentProvider` 都接受 `allowedIds`：`list_models` 按授权过滤并返回 `restricted` / `allowedProviderIds`，`generate_image` / `generate_sticker_pack` 传未授权 id 返回 `provider_not_allowed`（校验顺序：不存在 `unknown_provider` → 禁用 `provider_disabled` → 未授权 `provider_not_allowed`）。`analyze_image` 与 `estimate_vision_tokens` 不受供应商授权影响。
+- **令牌授权（MCP 作用域）**：`api_tokens` 表新增 `provider_ids`（JSON 数组；`NULL` = 全部供应商）。`POST /api/tokens` / `PATCH /api/tokens/:id` 接受 `providers: string[] | null`（未知 id → 400 `unknown_provider`；`[]` = 不允许任何供应商）。MCP 路由把令牌的授权集合传给 `handleMcpMessage(raw, { providerIds })`，`describeProviders` / `selectProvider` / `selectTransparentProvider` 都接受 `allowedIds`：`list_models` 按授权过滤并返回 `restricted` / `allowedProviderIds`，`generate_image` / `generate_sticker_pack` 传未授权 id 返回 `provider_not_allowed`（校验顺序：不存在 `unknown_provider` → 禁用 `provider_disabled` → 未授权 `provider_not_allowed`）。`analyze_image` 可选 `provider`（必须是 responses 协议），不传则自动选授权范围内第一个在线的 responses 供应商；`estimate_vision_tokens` 不受供应商授权影响。
 
 
 ## 10. Gemini 图像供应商（Nano Banana）

@@ -245,6 +245,8 @@ export default function AnalyzePage() {
         } else {
           const form = new FormData();
           form.append("file", file, file.name);
+          // 上传到当前选中的 OpenAI（responses）供应商；未选中时由服务端自动挑一个在线的
+          if (selectedId) form.append("provider", selectedId);
           const uploaded = await requestJson<UploadResponse>("/api/files", { method: "POST", body: form });
           const fileId = uploaded.id;
           if (!fileId) throw new Error("Files API 没有返回 file_id");

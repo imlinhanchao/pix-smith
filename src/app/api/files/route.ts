@@ -1,7 +1,8 @@
 import type { NextRequest } from "next/server";
 import { fail, ok } from "@/lib/api";
 import { currentUser } from "@/lib/auth";
-import { openaiFetch, parseOpenAIError } from "@/lib/openai";
+import { errorPayload, parseOpenAIError, providerFetch } from "@/lib/openai";
+import { selectProvider } from "@/lib/providers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,6 +10,7 @@ export const dynamic = "force-dynamic";
 /**
  * 代理上传到 Files API（purpose=vision），返回 file_id 给视觉分析/参考图复用。
  * 浏览器不能直接调 OpenAI，所以走这里。
+ * 上传到「OpenAI（responses）」供应商：表单可带 provider，不传则自动选第一个在线的 responses 供应商。
  */
 export async function POST(req: NextRequest) {
   if (!(await currentUser())) return fail(401, "未登录或会话已过期", { code: "unauthorized" });
@@ -25,6 +27,17 @@ export async function POST(req: NextRequest) {
   if (file.size === 0) return fail(400, "文件为空");
   if (file.size > 50 * 1024 * 1024) return fail(413, "文件超过 50MB 限制");
 
+  let provider;
+  try {
+    provider = await selectProvider({
+      id: String(form.get("provider") ?? "").trim() || null,
+      requireMode: "responses",
+    });
+  } catch (err) {
+    const p = errorPayload(err);
+    return fail(p.status, p.message, { code: p.code ?? undefined, type: p.type ?? undefined });
+  }
+
   const upstream = new FormData();
   upstream.append("file", file, file.name || "image.png");
   upstream.append("purpose", "vision");
@@ -32,7 +45,7 @@ export async function POST(req: NextRequest) {
   upstream.append("expires_after[seconds]", "2592000");
 
   try {
-    const res = await openaiFetch("/files", {
+    const res = await providerFetch(provider, "/files", {
       method: "POST",
       body: upstream,
       timeoutMs: 120_000,

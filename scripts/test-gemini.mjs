@@ -210,28 +210,8 @@ async function main() {
     // 测试用进程环境变量覆盖项目 .env（否则会读到真实 key/供应商配置）
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 内置 default：images 模式指向 mock（在线，但不用于本测试），OPENAI_* 指向不可达端点
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: KEY_IMAGES,
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: KEY_DEFAULT,
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
-
-    // Gemini 供应商：base 不带 /v1 → host 是 127.0.0.1 → relay flavor
-    IMAGE_PROVIDERS: "gemini1,gemini-google",
-    IMAGE_PROVIDER_GEMINI1_MODE: "gemini",
-    IMAGE_PROVIDER_GEMINI1_LABEL: "Gemini 官方",
-    IMAGE_PROVIDER_GEMINI1_BASE: `${MOCK}`,
-    IMAGE_PROVIDER_GEMINI1_KEY: KEY_GEMINI,
-    IMAGE_PROVIDER_GEMINI1_MODELS: MOCK_IMAGE_MODEL,
-    // 「官方直连」形状（base 里带 googleapis.com → flavor=google，同步 JSON + 多图）
-    IMAGE_PROVIDER_GEMINI_GOOGLE_MODE: "gemini",
-    IMAGE_PROVIDER_GEMINI_GOOGLE_LABEL: "Gemini 官方直连 mock",
-    IMAGE_PROVIDER_GEMINI_GOOGLE_BASE: `${MOCK}/googleapis.com`,
-    IMAGE_PROVIDER_GEMINI_GOOGLE_KEY: KEY_GEMINI,
-    IMAGE_PROVIDER_GEMINI_GOOGLE_MODELS: MOCK_IMAGE_MODEL,
 
     DB_PATH: ".tmp/e2e-gemini/app.db",
     IMAGE_DIR: ".tmp/e2e-gemini/images",
@@ -282,6 +262,33 @@ async function main() {
     const authed = (init = {}) => ({
       ...init,
       headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) },
+    });
+
+    // 供应商不再从 .env 导入：用 API 建两条（可达 id 便于断言）
+    async function createProvider(spec) {
+      const res = await request(
+        `${APP}/api/providers`,
+        authed({ method: "POST", body: JSON.stringify(spec) }),
+      );
+      const body = await readBody(res);
+      assert.equal(res.status, 201, `创建供应商失败（${spec.id}）：${res.status} ${snippet(body.text)}`);
+      return body.json?.provider;
+    }
+    await createProvider({
+      id: "gemini1",
+      label: "Gemini 官方",
+      mode: "gemini",
+      base: MOCK,
+      apiKey: KEY_GEMINI,
+      models: [MOCK_IMAGE_MODEL],
+    });
+    await createProvider({
+      id: "gemini-google",
+      label: "Gemini 官方直连 mock",
+      mode: "gemini",
+      base: `${MOCK}/googleapis.com`,
+      apiKey: KEY_GEMINI,
+      models: [MOCK_IMAGE_MODEL],
     });
 
     async function postGenerate(payload, timeoutMs = 120_000) {

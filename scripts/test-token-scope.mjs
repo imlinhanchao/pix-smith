@@ -1,7 +1,7 @@
 /**
  * MCP 令牌「可用供应商授权」端到端自测：
  *  - 起本地 mock（scripts/mock-rightapi.mjs，4110）
- *  - 用 alpha=images 在线 / beta=responses 在线 / default 在线的 env 起 Next dev（3217 / .tmp/e2e-token-scope）
+ *  - 起 Next dev（3217 / .tmp/e2e-token-scope），登录后创建 default/alpha（images）/ beta（responses）三个供应商
  *  - 覆盖：
  *    1) POST /api/tokens 带 providers:["alpha"] → tokenRecord.providers 正确；GET /api/tokens 同步
  *    2) MCP list_models 按令牌收窄：providers/order/defaultProviderId/restricted/allowedProviderIds
@@ -163,25 +163,8 @@ async function main() {
     ...process.env,
     PIXSMITH_ENV_OVERRIDE: "1",
 
-    // 内置 default：images 模式指向 mock（在线）
-    IMAGE_API_MODE: "images",
-    IMAGE_API_BASE: `${MOCK}/v1`,
-    IMAGE_API_KEY: "test-key-images",
-    OPENAI_API_BASE: OFFLINE_BASE,
-    OPENAI_API_KEY: "sk-test-default",
     IMAGE_API_POLL_MS: "150",
     IMAGE_API_TIMEOUT_MS: "8000",
-
-    // 两个额外供应商：alpha=images 在线 / beta=responses 在线
-    IMAGE_PROVIDERS: "alpha,beta",
-    IMAGE_PROVIDER_ALPHA_MODE: "images",
-    IMAGE_PROVIDER_ALPHA_LABEL: "Alpha",
-    IMAGE_PROVIDER_ALPHA_BASE: `${MOCK}/v1`,
-    IMAGE_PROVIDER_ALPHA_KEY: "test-key-images",
-    IMAGE_PROVIDER_BETA_MODE: "responses",
-    IMAGE_PROVIDER_BETA_LABEL: "Beta",
-    IMAGE_PROVIDER_BETA_BASE: `${MOCK}/v1`,
-    IMAGE_PROVIDER_BETA_KEY: "test-key-responses",
 
     DB_PATH: ".tmp/e2e-token-scope/app.db",
     IMAGE_DIR: ".tmp/e2e-token-scope/images",
@@ -233,6 +216,15 @@ async function main() {
       ...init,
       headers: { "content-type": "application/json", cookie, ...(init.headers ?? {}) },
     });
+
+    // 供应商不再从 .env 导入：default（images）/ alpha（images）/ beta（responses）三条
+    async function createProvider(spec) {
+      const res = await fetch(`${APP}/api/providers`, authed({ method: "POST", body: JSON.stringify(spec) }));
+      assert.equal(res.status, 201, `创建供应商 ${spec.id} 失败：${res.status} ${await res.text()}`);
+    }
+    await createProvider({ id: "default", label: "Default", mode: "images", base: `${MOCK}/v1`, apiKey: "test-key-images" });
+    await createProvider({ id: "alpha", label: "Alpha", mode: "images", base: `${MOCK}/v1`, apiKey: "test-key-images" });
+    await createProvider({ id: "beta", label: "Beta", mode: "responses", base: `${MOCK}/v1`, apiKey: "test-key-responses" });
 
     /** 带 cookie 的 REST 调用 */
     async function rest(method, pathname, body, timeoutMs = 30_000) {

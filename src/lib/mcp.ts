@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { completeRun, createRun, getAsset, listRuns, updateRunRequest, type RunKind } from "./db";
-import { errorPayload, openaiJson, providerJson } from "./openai";
+import { errorPayload, providerJson } from "./openai";
 import {
   buildAnalyzeRequest,
   buildGenerateRequest,
@@ -191,6 +191,11 @@ export const MCP_TOOLS: McpTool[] = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "要问的问题，默认「请详细描述这张图片的内容」" },
+        provider: {
+          type: "string",
+          description:
+            "视觉分析供应商 id（必须是 OpenAI / responses 协议，见 list_models）；不传则自动选授权范围内第一个在线的 responses 供应商",
+        },
         model: { type: "string", default: "gpt-6.2-astra", description: "支持视觉的主线模型" },
         detail: { type: "string", enum: ["auto", "low", "high", "original"], default: "auto", description: "图像精度；原图坐标类任务用 original" },
         images: { type: "array", items: IMAGE_REF_SCHEMA, minItems: 1, maxItems: 4 },
@@ -743,7 +748,7 @@ async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = 
   }
 }
 
-async function runAnalyze(args: Record<string, unknown>): Promise<ToolResult> {
+async function runAnalyze(args: Record<string, unknown>, ctx: McpCallContext = {}): Promise<ToolResult> {
   const images = toImageRefs(args.images);
   if (images.length === 0) return { content: [text("images 至少需要一张图片")], isError: true };
   if (images.length > 4) return { content: [text("一次最多分析 4 张图片")], isError: true };
@@ -756,6 +761,17 @@ async function runAnalyze(args: Record<string, unknown>): Promise<ToolResult> {
   };
 
   const requestBody = buildAnalyzeRequest(payload);
+  let provider;
+  try {
+    provider = await selectProvider({
+      id: asString(args.provider) ?? null,
+      requireMode: "responses",
+      allowedIds: ctx.providerIds,
+    });
+  } catch (err) {
+    const p = errorPayload(err);
+    return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
+  }
   const runId = crypto.randomUUID();
   createRun({ id: runId, kind: "analyze", model: payload.model, imageModel: null, prompt: payload.prompt, request: {} });
   // 内联图片要落成 assets 行（有 run_id 外键），必须等 run 建好后再 sanitize
@@ -765,10 +781,15 @@ async function runAnalyze(args: Record<string, unknown>): Promise<ToolResult> {
   } catch {
     storedRequest = { model: payload.model, note: "输入图片保存失败" };
   }
+  if (storedRequest && typeof storedRequest === "object" && !Array.isArray(storedRequest)) {
+    storedRequest = { ...(storedRequest as Record<string, unknown>), _provider: provider.id };
+  }
   updateRunRequest(runId, storedRequest);
 
   try {
-    const { data, requestId } = await openaiJson<Record<string, unknown>>("/responses", requestBody, { timeoutMs: 240_000 });
+    const { data, requestId } = await providerJson<Record<string, unknown>>(provider, "/responses", requestBody, {
+      timeoutMs: 240_000,
+    });
     const answer = outputText(data);
     const usage = (data.usage ?? null) as UsageLike | null;
     let storedResponse: unknown = data;
@@ -1076,7 +1097,7 @@ export async function callMcpTool(name: string, args: unknown, ctx: McpCallConte
     case "generate_image":
       return runGenerate(a, ctx);
     case "analyze_image":
-      return runAnalyze(a);
+      return runAnalyze(a, ctx);
     case "estimate_vision_tokens":
       return runEstimate(a);
     case "list_models":

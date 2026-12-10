@@ -1,7 +1,11 @@
 /**
  * 运行时配置。所有值优先来自项目根目录的 .env（`.env.local` > `.env`），
  * 进程环境变量只作为补充 —— 这样以 .env 为主，避免 shell / PM2 / 容器里遗留的
- * OPENAI_API_KEY、OPENAI_BASE_URL 等变量悄悄覆盖项目配置（本项目历史上踩过这个坑）。
+ * 变量悄悄覆盖项目配置。
+ *
+ * 只保留「运行环境」级配置：登录认证、会话、存储路径、异步任务轮询参数、环境覆盖开关。
+ * 生图供应商（名称、协议、端点、API Key、模型）全部在 SQLite 的 providers 表里，
+ * 通过 /providers 页面管理，不再从 .env 读取、也不做首次导入。
  *
  * 需要让进程环境变量优先（容器只注入 env、CI、E2E 测试）时设置：
  *   PIXSMITH_ENV_OVERRIDE=1
@@ -56,7 +60,7 @@ export const ENV_OVERRIDE = (process.env.PIXSMITH_ENV_OVERRIDE ?? "").trim() ===
 /** 读配置：默认 .env 优先，进程环境变量兜底；ENV_OVERRIDE=1 时反过来 */
 export function setting(name: string, fallback = ""): string {
   const fromFile = (fileEnv[name] ?? "").trim();
-  // 为空字符串也算「显式设置」，方便在 override 模式下清空 .env 里的值（例如 IMAGE_PROVIDERS=）
+  // 为空字符串也算「显式设置」，方便在 override 模式下清空 .env 里的值
   const hasProcess = Object.prototype.hasOwnProperty.call(process.env, name);
   const fromProcess = hasProcess ? (process.env[name] ?? "").trim() : null;
   const value = ENV_OVERRIDE ? (fromProcess !== null ? fromProcess : fromFile) : fromFile || fromProcess || "";
@@ -69,38 +73,10 @@ const num = (name: string, fallback: number, min: number, max: number) => {
   return Math.min(Math.max(Math.round(n), min), max);
 };
 
-/**
- * 图像接口模式（内置 default 供应商）：
- * - "responses"（默认）：OpenAI 官方 Responses API（tools:[{type:"image_generation"}]，流式过程图、透明背景，base64 结果）
- * - "images"：OpenAI Images 协议兼容中转（如 RightAPI/RC）：/images/generations、/images/edits，async 任务 + 轮询，结果为 URL
- */
-export type ImageApiMode = "responses" | "images";
-
-const imageApiModeRaw = setting("IMAGE_API_MODE").toLowerCase();
-const openaiBase = (setting("OPENAI_API_BASE") || "https://api.openai.com/v1").replace(/\/+$/, "");
-const openaiKey = setting("OPENAI_API_KEY") || setting("KEY");
-
-/** 图片接口端点：默认跟随 OPENAI_API_BASE，可用 IMAGE_API_BASE 单独指向中转（例如 https://www.rightapi.ai/v1） */
-const imageApiBase = (setting("IMAGE_API_BASE") || openaiBase).replace(/\/+$/, "");
-
 export const ENV = {
-  /** OpenAI key：优先 OPENAI_API_KEY，兼容用户原先写的 KEY */
-  openaiKey,
-  /**
-   * 端点。刻意不读 OPENAI_BASE_URL —— 本机 shell 里那个变量指向别的服务商（DeepSeek），
-   * 继承进来会让所有请求打错服务。要换代理请改 OPENAI_API_BASE。
-   */
-  openaiBase,
-
-  /** 图像接口模式（见上方注释），默认 responses */
-  imageApiMode: (imageApiModeRaw === "images" ? "images" : "responses") as ImageApiMode,
-  /** 图像接口端点（IMAGE_API_BASE 优先，否则 OPENAI_API_BASE） */
-  imageApiBase,
-  /** 图像接口 key（IMAGE_API_KEY 优先，否则与 OPENAI_API_KEY 共用） */
-  imageApiKey: setting("IMAGE_API_KEY") || openaiKey,
-  /** Images 协议异步任务轮询间隔（毫秒） */
+  /** 异步任务轮询间隔（毫秒），RightCode 兼容 / Gemini 中转等任务型接口共用 */
   imageApiPollMs: num("IMAGE_API_POLL_MS", 4000, 1000, 30_000),
-  /** Images 协议异步任务整体等待上限（毫秒），GIF 大图可能 5–6 分钟 */
+  /** 异步任务整体等待上限（毫秒），GIF 大图可能 5–6 分钟 */
   imageApiTimeoutMs: num("IMAGE_API_TIMEOUT_MS", 600_000, 30_000, 3_600_000),
 
   authUser: setting("AUTH_USERNAME") || "admin",
@@ -113,10 +89,6 @@ export const ENV = {
 
   /** 是否由进程环境变量覆盖 .env（PIXSMITH_ENV_OVERRIDE=1） */
   envOverride: ENV_OVERRIDE,
-
-  hasKey: () => Boolean(ENV.openaiKey),
-  hasImageKey: () => Boolean(ENV.imageApiKey),
-  isImagesMode: () => ENV.imageApiMode === "images",
 } as const;
 
 export function absPath(p: string): string {
