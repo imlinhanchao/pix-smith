@@ -14,10 +14,6 @@
 [![GitHub](docs/brand/badges/github.svg)](https://github.com/imlinhanchao/pix-smith)
 [![CI](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml/badge.svg)](https://github.com/imlinhanchao/pix-smith/actions/workflows/ci.yml)
 
-`pix`（像素）+ `smith`（工匠）：一个把 [《图像与视觉》](https://developers.openai.com/zh-Hans/api/docs/guides/images-vision?api-mode=responses) 文档真正跑起来的工坊。
-
-仓库：<https://github.com/imlinhanchao/pix-smith>
-
 </div>
 
 ---
@@ -90,16 +86,16 @@ npm run dev               # http://localhost:3100
 npm run build && npm start
 ```
 
-### 下载发布包部署（Release）
+### 部署
 
-不想 clone 仓库，可以直接从 [Releases](https://github.com/imlinhanchao/pix-smith/releases) 下载发布包
+从 [Releases](https://github.com/imlinhanchao/pix-smith/releases) 下载发布包
 （`pixsmith-<version>.tar.gz` / `.zip`）。包里已经包含 `.next` 生产构建产物，目标机器只需要 Node.js 24+，
 **不需要重新 `next build`**，也没有 `node_modules`：
 
 ```bash
 tar -xzf pixsmith-<version>.tar.gz
 cd pixsmith-<version>
-npm install --omit=dev      # 或 npm ci --omit=dev
+npm ci --omit=dev
 cp .env.example .env        # 必改 AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET
 npm start                   # http://<服务器IP>:3100
 ```
@@ -124,7 +120,7 @@ Windows PowerShell：
 Get-FileHash .\pixsmith-<version>.zip -Algorithm SHA256   # 与 SHA256SUMS 中对应行比对
 ```
 
-发布由 [release.yml](.github/workflows/release.yml) 完成：生产构建 → 打包 → **在干净目录里真实执行 `npm install --omit=dev` + `npm start` 自检** → 汇总 SHA256 → 发布到 GitHub Release。打 tag 即触发：
+发布由 [release.yml](.github/workflows/release.yml) 完成：生产构建 → 打包 → **在干净目录里真实执行 `npm ci --omit=dev` + `npm start` 自检** → 汇总 SHA256 → 发布到 GitHub Release。打 tag 即触发：
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
@@ -163,20 +159,6 @@ npm run pack:release        # 产物在 dist/，同时生成 tar.gz 与 zip
 | 生成历史、请求参数、响应 JSON、用量 | SQLite `runs` 表 | 页面自动写入；`/history` 查看/回放 |
 | 图片文件 | `data/images/`，元数据在 `assets` 表 | 自动落盘 |
 | 右上角当前供应商、费用单价 | 浏览器 localStorage | header 下拉 / 生成页「费用单价」面板 |
-
-## RightCode 兼容（RightAPI / Right Code）
-
-这是 OpenAI Images 协议形状的中转（异步任务 + URL）。**推荐在 `/providers` 页面添加**：协议选「RightCode 兼容」，base 填渠道地址（如 `https://www.rightapi.ai/v1`），key 填中转 key——不需要改 `.env`，也不用重启。
-
-该供应商下的 `/generate` 走异步任务流程：提交 `POST /images/generations`（带参考图时 `POST /images/edits`）→ 拿 `task_id` → 轮询 `GET /tasks/{task_id}` → 服务端下载结果 URL 并落盘。页面会实时显示任务进度，历史记录里保留请求、task 响应与本地图片；等价请求面板会生成对应的「提交 + 轮询」代码。
-
-差异与限制：
-
-- 不需要 OpenAI 的主模型，图像模型直接作为 `model` 发给接口（`gpt-image-2` / `-2.5-flare|sunburst` / `-2.6-flare|sunburst`）。
-- 结果只有临时图片 URL（本项目自动下载保存），没有流式过程图 `partial_images`。
-- 不支持透明背景、mask、variations；SVG 会退化成 PNG。因此**表情包工坊在 RightCode 兼容供应商下会置灰**（接口层返回 `provider_unsupported`）。
-- 视觉分析和表情包只接受 OpenAI（responses）供应商（选中其它供应商时界面置灰）；没有指定供应商的视觉分析会自动选第一个在线的 OpenAI（responses）供应商。Files API 上传也走选中的 OpenAI 供应商。
-- 中转的排队、限流、额度与耗时不受本项目控制；GIF 与 `xhigh`/`max` 大图建议调大 `IMAGE_API_TIMEOUT_MS`。
 
 ## 多供应商管理（SQLite）
 
