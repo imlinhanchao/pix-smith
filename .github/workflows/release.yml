@@ -154,53 +154,9 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           cat > release-notes.md <<'EOF'
-          PixSmith 的 Node 运行包：包内已经包含 `.next` 生产构建产物，目标机器只需要 Node.js，
-          **不需要重新 `next build`**。解压后安装生产依赖即可启动。
+          PixSmith <version> · Node 运行包（含 `.next` 生产构建产物）
 
-          > 要求 Node.js 24+（内置 `node:sqlite` 在 24 起无需实验参数）。包内不含 `node_modules`。
-
-          ## 下载
-
-          | 文件（版本号即本页版本） | 平台 |
-          | --- | --- |
-          | `pixsmith-<version>.tar.gz` | Linux / macOS |
-          | `pixsmith-<version>.zip` | Windows |
-          | `SHA256SUMS` | 校验和 |
-
-          ## 部署
-
-          ```bash
-          tar -xzf pixsmith-<version>.tar.gz
-          cd pixsmith-<version>
-          npm install --omit=dev      # 或 npm ci --omit=dev
-          cp .env.example .env        # 修改 AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET
-          npm start                   # 默认 http://<服务器IP>:3100
-          ```
-
-          Windows（PowerShell）：
-
-          ```powershell
-          Expand-Archive pixsmith-<version>.zip -DestinationPath .
-          cd pixsmith-<version>
-          npm install --omit=dev
-          copy .env.example .env
-          npm start
-          ```
-
-          - 登录密码没有默认值，`AUTH_PASSWORD` 必须自己设置（`AUTH_SECRET` 用 `openssl rand -hex 32` 生成）；
-          - 供应商和 API Key 不在 `.env` 里，启动后到 `/providers` 页面添加；
-          - 数据默认在解压目录的 `data/`，升级时保留 `data/` 和 `.env` 即可；
-          - 包内 `DEPLOY.md` 有 systemd、Nginx 反代、HTTPS、升级与排错说明。
-
-          ## 校验下载
-
-          下载 `SHA256SUMS` 后：
-
-          ```bash
-          sha256sum -c SHA256SUMS
-          ```
-
-          > 本次发布版本 <version>。详细变更见下方自动生成的提交记录。
+          部署、下载与校验见 [README · 下载发布包部署](https://github.com/imlinhanchao/pix-smith#下载发布包部署release)。
           EOF
           sed -i "s/<version>/${VERSION}/g" release-notes.md
           cat release-notes.md

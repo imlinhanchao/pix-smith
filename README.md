@@ -109,6 +109,21 @@ npm start                   # http://<服务器IP>:3100
 包内 `DEPLOY.md` 写明了 systemd、Nginx 反代、HTTPS、升级与备份做法；数据默认在解压目录的 `data/`。
 Windows 解压 `zip` 后同样执行 `npm install --omit=dev`、复制 `.env.example` 为 `.env`，再 `npm start`。
 
+每个 Release 都附带 `SHA256SUMS`，下载后可以校验文件是否完整：
+
+```bash
+# Linux
+grep 'pixsmith-<version>.tar.gz' SHA256SUMS | sha256sum -c -
+# macOS
+grep 'pixsmith-<version>.tar.gz' SHA256SUMS | shasum -a 256 -c -
+```
+
+Windows PowerShell：
+
+```powershell
+Get-FileHash .\pixsmith-<version>.zip -Algorithm SHA256   # 与 SHA256SUMS 中对应行比对
+```
+
 发布由 [release.yml](.github/workflows/release.yml) 完成：生产构建 → 打包 → **在干净目录里真实执行 `npm install --omit=dev` + `npm start` 自检** → 汇总 SHA256 → 发布到 GitHub Release。打 tag 即触发：
 
 ```bash
