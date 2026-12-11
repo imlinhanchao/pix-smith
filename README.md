@@ -90,6 +90,42 @@ npm run dev               # http://localhost:3100
 npm run build && npm start
 ```
 
+### 下载安装包部署（Release）
+
+不想装 Node.js、也不想 clone 仓库，可以直接从 [Releases](https://github.com/imlinhanchao/pix-smith/releases) 下载压缩包：
+
+| 平台 | 文件 |
+| --- | --- |
+| Linux x86_64（云服务器 / VPS） | `pixsmith-<version>-linux-x64.tar.gz` |
+| Linux arm64（ARM 云主机、树莓派 4/5） | `pixsmith-<version>-linux-arm64.tar.gz` |
+| macOS Apple Silicon / Intel | `pixsmith-<version>-darwin-arm64.tar.gz` / `-darwin-x64.tar.gz` |
+| Windows 10/11 x64 | `pixsmith-<version>-win-x64.zip` |
+
+每个包都内置了官方 Node.js 运行时（下载时校验 SHA256），目标机器**不需要安装 Node.js / npm**：
+
+```bash
+tar -xzf pixsmith-<version>-linux-x64.tar.gz
+cd pixsmith-<version>-linux-x64
+cp .env.example .env        # 必改 AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET
+./start.sh                  # http://<服务器IP>:3100
+```
+
+包内 `DEPLOY.md` 写明了 systemd、Nginx 反代、HTTPS、升级与备份做法；数据默认在解压目录的 `data/`。
+Windows 解压后复制 `.env.example` 为 `.env`，运行 `start.cmd`。
+
+发布由 [release.yml](.github/workflows/release.yml) 完成：五平台原生构建 → 打包并做启动自检 → 汇总 SHA256 → 发布到 GitHub Release。打 tag 即触发：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+也可以在 Actions 页面手动运行（`publish` 关掉就只打包、不发 Release）。本机预览打包产物：
+
+```bash
+npm run build
+npm run pack:release            # 产物在 dist/，默认打包当前平台
+```
+
 ### 环境变量
 
 > **供应商与 API Key 只存在 SQLite**（`/providers` 页面管理）。`.env` 只保留运行环境配置；v1 的 `OPENAI_API_KEY`、`IMAGE_API_*`、`IMAGE_PROVIDERS`、`IMAGE_PROVIDER_*`、`GEMINI/XAI/OPENROUTER_API_KEY` 已全部移除，填了也不会生效。
@@ -245,6 +281,7 @@ scripts/                      token 公式自检、无依赖 CDP 截图、mock �
 npm run dev            # 开发模式，:3100
 npm run build          # 生产构建
 npm start              # 生产模式，:3100
+npm run pack:release   # 打包当前平台的可分发压缩包（需先 build，产物在 dist/）
 npm run typecheck      # tsc --noEmit
 npm run check:tokens   # 用文档示例校验 token 公式（1229 / 3000 / 2458）
 npm run test:images    # RightCode 兼容模式端到端自测（本地 mock 中转 + 独立 dev server）

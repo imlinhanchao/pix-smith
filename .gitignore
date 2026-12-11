@@ -11,3 +11,4 @@ data/
 next-env.d.ts
 tsconfig.tsbuildinfo
 .tmp/
+dist/
