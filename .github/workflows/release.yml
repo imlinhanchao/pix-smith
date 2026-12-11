@@ -1,6 +1,6 @@
 name: Release
 
-# 打 tag（v0.1.0）即自动打包并发布到 GitHub Release；
+# 打 tag（v0.1.0）即自动构建、打包并发布到 GitHub Release；
 # 也可以在 Actions 页面手动运行（可只打包含产物、不发布）。
 on:
   push:
@@ -24,10 +24,6 @@ permissions:
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
-
-env:
-  # 打进发布包的 Node.js 运行时版本（走 nodejs.org 官方发行包并校验 SHA256）
-  BUNDLED_NODE_VERSION: "24.14.1"
 
 jobs:
   meta:
@@ -57,7 +53,7 @@ jobs:
             echo "## Release ${TAG}"
             echo ""
             echo "- 版本：\`${TAG#v}\`"
-            echo "- 内置 Node.js：\`$BUNDLED_NODE_VERSION\`"
+            echo "- 运行方式：解压后 \`npm install --omit=dev\` + \`npm start\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify:
@@ -83,24 +79,10 @@ jobs:
         run: npm run check:tokens
 
   package:
-    name: 打包 ${{ matrix.target }}
+    name: 构建并打包
     needs: [meta, verify]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: linux-x64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-          - os: macos-15
-            target: darwin-arm64
-          - os: macos-15-intel
-            target: darwin-x64
-          - os: windows-latest
-            target: win-x64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -112,20 +94,19 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
-      - name: 生产构建（standalone）
+      - name: 生产构建
         run: npm run build
 
-      - name: 打包（内置 Node 运行时 + 启动脚本 + 启动自检）
+      - name: 打包（含 npm install --omit=dev + npm start 自检）
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: NODE_VERSION="$BUNDLED_NODE_VERSION" node scripts/package-release.mjs
+        run: node scripts/package-release.mjs
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v7
         with:
-          name: pixsmith-${{ matrix.target }}
+          name: pixsmith
           path: |
             dist/pixsmith-*.tar.gz
             dist/pixsmith-*.zip
@@ -141,10 +122,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: 下载全部平台的产物
+      - name: 下载全部产物
         uses: actions/download-artifact@v8
         with:
-          pattern: pixsmith-*
+          pattern: pixsmith
           path: dist
           merge-multiple: true
 
@@ -173,29 +154,38 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           cat > release-notes.md <<'EOF'
-          PixSmith 免安装发布包：每个压缩包都**内置 Node.js 运行时**，目标机器不需要安装
-          Node.js / npm，也没有 `npm install`，解压 → 配置 `.env` → 启动即可部署。
+          PixSmith 的 Node 运行包：包内已经包含 `.next` 生产构建产物，目标机器只需要 Node.js，
+          **不需要重新 `next build`**。解压后安装生产依赖即可启动。
+
+          > 要求 Node.js 24+（内置 `node:sqlite` 在 24 起无需实验参数）。包内不含 `node_modules`。
 
           ## 下载
 
-          | 平台 | 文件（文件名里的版本号即本页版本） |
+          | 文件（版本号即本页版本） | 平台 |
           | --- | --- |
-          | Linux x86_64（大部分云服务器 / VPS） | `pixsmith-<version>-linux-x64.tar.gz` |
-          | Linux arm64（ARM 云主机、树莓派 4/5） | `pixsmith-<version>-linux-arm64.tar.gz` |
-          | macOS Apple Silicon（M 系列） | `pixsmith-<version>-darwin-arm64.tar.gz` |
-          | macOS Intel | `pixsmith-<version>-darwin-x64.tar.gz` |
-          | Windows 10/11 x64 | `pixsmith-<version>-win-x64.zip` |
+          | `pixsmith-<version>.tar.gz` | Linux / macOS |
+          | `pixsmith-<version>.zip` | Windows |
+          | `SHA256SUMS` | 校验和 |
 
-          ## 三步启动（Linux / macOS）
+          ## 部署
 
           ```bash
-          tar -xzf pixsmith-<version>-linux-x64.tar.gz
-          cd pixsmith-<version>-linux-x64
-          cp .env.example .env    # 修改 AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET
-          ./start.sh              # 默认 http://<服务器IP>:3100
+          tar -xzf pixsmith-<version>.tar.gz
+          cd pixsmith-<version>
+          npm install --omit=dev      # 或 npm ci --omit=dev
+          cp .env.example .env        # 修改 AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET
+          npm start                   # 默认 http://<服务器IP>:3100
           ```
 
-          Windows 解压后先 `copy .env.example .env`，再双击 / 运行 `start.cmd`。
+          Windows（PowerShell）：
+
+          ```powershell
+          Expand-Archive pixsmith-<version>.zip -DestinationPath .
+          cd pixsmith-<version>
+          npm install --omit=dev
+          copy .env.example .env
+          npm start
+          ```
 
           - 登录密码没有默认值，`AUTH_PASSWORD` 必须自己设置（`AUTH_SECRET` 用 `openssl rand -hex 32` 生成）；
           - 供应商和 API Key 不在 `.env` 里，启动后到 `/providers` 页面添加；
@@ -210,12 +200,9 @@ jobs:
           sha256sum -c SHA256SUMS
           ```
 
-          运行时要求：Linux glibc ≥ 2.28（Ubuntu 20.04+ / Debian 10+），macOS 11+，Windows 10+。
-
-          > 本次发布内置 Node.js <node>。详细变更见下方自动生成的提交记录。
+          > 本次发布版本 <version>。详细变更见下方自动生成的提交记录。
           EOF
-          # 用实际版本号替换占位符
-          sed -i "s/<version>/${VERSION}/g; s/<node>/${BUNDLED_NODE_VERSION}/g" release-notes.md
+          sed -i "s/<version>/${VERSION}/g" release-notes.md
           cat release-notes.md
 
       - name: 创建 / 更新 GitHub Release
