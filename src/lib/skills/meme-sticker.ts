@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { absPath } from "../env";
-import { completeRun, createRun, getAsset } from "../db";
+import { completeRun, createRun, getAsset, type RunSource } from "../db";
 import { errorPayload, providerJson } from "../openai";
 import { buildGenerateRequest, type GeneratePayload } from "../requests";
 import { findImageCall } from "../response";
@@ -64,6 +64,8 @@ export interface MemeStickerOptions {
   providerId?: string | null;
   /** 令牌授权集合（MCP 用）：null/undefined = 不限制 */
   allowedProviderIds?: string[] | null;
+  /** 记录来源：web（页面/接口）或 mcp（令牌调用），只影响历史记录的来源标记 */
+  source?: RunSource;
 }
 
 export interface MemeStickerItem {
@@ -133,7 +135,7 @@ export function buildSheetPrompt(opts: MemeStickerOptions, sheet: "a" | "b"): st
 
 async function generateSheet(
   payload: GeneratePayload,
-  meta: { packId: string; sheet: "a" | "b" },
+  meta: { packId: string; sheet: "a" | "b"; source: RunSource },
   provider: ImageProvider,
 ): Promise<{
   ok: boolean;
@@ -147,6 +149,7 @@ async function generateSheet(
   createRun({
     id: runId,
     kind: "generate",
+    source: meta.source,
     model: payload.model,
     imageModel: payload.params.imageModel,
     prompt: payload.prompt,
@@ -242,7 +245,7 @@ export async function generateMemeStickerPack(
       images: reference ? [{ kind: "data", dataUrl: reference }] : [],
       params: { ...baseParams, action: reference ? "edit" : "generate" },
     };
-    const r = await generateSheet(payload, { packId, sheet }, provider);
+    const r = await generateSheet(payload, { packId, sheet, source: opts.source ?? "web" }, provider);
     if (!r.ok || !r.asset) {
       failedSheets.push(sheet);
       onEvent({ type: "error", phase: `sheet_${sheet}`, message: r.error?.message ?? "贴纸表生成失败" });

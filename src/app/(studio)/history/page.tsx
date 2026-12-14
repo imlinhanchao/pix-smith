@@ -10,6 +10,7 @@ import {
   formatTime,
   kindLabel,
   redirectIfUnauthorized,
+  sourceLabel,
   statusLabel,
   type RunsPage,
 } from "./types";
@@ -17,11 +18,25 @@ import {
 const LIMIT = 30;
 
 type KindFilter = "" | "generate" | "analyze";
+type SourceFilter = "" | "web" | "mcp";
+type StatusFilter = "" | "ok" | "error";
 
 const KIND_TABS: Array<{ value: KindFilter; label: string }> = [
   { value: "", label: "全部" },
   { value: "generate", label: "生成" },
   { value: "analyze", label: "分析" },
+];
+
+const SOURCE_OPTIONS: Array<{ value: SourceFilter; label: string }> = [
+  { value: "", label: "全部来源" },
+  { value: "web", label: "网页" },
+  { value: "mcp", label: "MCP" },
+];
+
+const STATUS_OPTIONS: Array<{ value: StatusFilter; label: string }> = [
+  { value: "", label: "全部状态" },
+  { value: "ok", label: "成功" },
+  { value: "error", label: "失败" },
 ];
 
 function HistoryIcon() {
@@ -53,6 +68,8 @@ function SearchIcon() {
 
 export default function HistoryPage() {
   const [kind, setKind] = useState<KindFilter>("");
+  const [source, setSource] = useState<SourceFilter>("");
+  const [status, setStatus] = useState<StatusFilter>("");
   const [query, setQuery] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [offset, setOffset] = useState(0);
@@ -82,6 +99,8 @@ export default function HistoryPage() {
 
     const params = new URLSearchParams();
     if (kind) params.set("kind", kind);
+    if (source) params.set("source", source);
+    if (status) params.set("status", status);
     if (appliedQuery) params.set("q", appliedQuery);
     params.set("limit", String(LIMIT));
     params.set("offset", String(offset));
@@ -111,7 +130,7 @@ export default function HistoryPage() {
       alive = false;
       controller.abort();
     };
-  }, [kind, appliedQuery, offset, reloadKey]);
+  }, [kind, source, status, appliedQuery, offset, reloadKey]);
 
   function onSearch(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -124,8 +143,20 @@ export default function HistoryPage() {
     setOffset(0);
   }
 
+  function changeSource(next: SourceFilter) {
+    setSource(next);
+    setOffset(0);
+  }
+
+  function changeStatus(next: StatusFilter) {
+    setStatus(next);
+    setOffset(0);
+  }
+
   function clearFilters() {
     setKind("");
+    setSource("");
+    setStatus("");
     setQuery("");
     setAppliedQuery("");
     setOffset(0);
@@ -161,7 +192,7 @@ export default function HistoryPage() {
   const to = data ? Math.min(data.offset + data.runs.length, data.total) : 0;
   const hasPrev = offset > 0;
   const hasNext = data ? offset + LIMIT < data.total : false;
-  const filtered = kind !== "" || appliedQuery !== "";
+  const filtered = kind !== "" || source !== "" || status !== "" || appliedQuery !== "";
 
   return (
     <div className="page">
@@ -171,7 +202,7 @@ export default function HistoryPage() {
           <h1 className="page-title">历史记录</h1>
           <p className="page-sub">
             所有生成与视觉分析请求都记在这里：状态、模型、提示词、估算费用，点开可以看到入库的请求 / 响应 JSON
-            与图片。
+            与图片。网页和 MCP（agent 调用）的记录都在这里，可按来源、类型、状态筛选，也能搜索提示词与模型。
           </p>
         </div>
         <div className="row wrap">
@@ -196,13 +227,43 @@ export default function HistoryPage() {
               ))}
             </div>
 
+            <select
+              className="select"
+              value={source}
+              onChange={(e) => changeSource(e.target.value as SourceFilter)}
+              aria-label="按来源筛选"
+              title="来源：网页 = 工作台页面 / 接口创建，MCP = agent 通过令牌创建"
+              style={{ width: 118 }}
+            >
+              {SOURCE_OPTIONS.map((item) => (
+                <option key={item.value || "all"} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select"
+              value={status}
+              onChange={(e) => changeStatus(e.target.value as StatusFilter)}
+              aria-label="按状态筛选"
+              title="只看成功或失败的记录"
+              style={{ width: 118 }}
+            >
+              {STATUS_OPTIONS.map((item) => (
+                <option key={item.value || "all"} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+
             <form className="row" style={{ flex: 1, minWidth: 240, gap: 8 }} onSubmit={onSearch}>
               <input
                 className="input"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索提示词或模型 id…"
-                aria-label="搜索提示词或模型"
+                placeholder="搜索提示词、模型或错误码…"
+                aria-label="搜索提示词、模型或错误码"
                 style={{ minWidth: 0 }}
               />
               <button type="submit" className="btn btn-sm" disabled={loading}>
@@ -298,11 +359,12 @@ export default function HistoryPage() {
               </div>
             ) : data ? (
               <div style={{ overflowX: "auto" }}>
-                <table className="table" style={{ tableLayout: "fixed", minWidth: 1020 }}>
+                <table className="table" style={{ tableLayout: "fixed", minWidth: 1090 }}>
                   <thead>
                     <tr>
                       <th style={{ width: 92 }}>图片</th>
                       <th style={{ width: 64 }}>类型</th>
+                      <th style={{ width: 68 }}>来源</th>
                       <th style={{ width: 112 }}>状态</th>
                       <th style={{ width: 176 }}>模型</th>
                       <th>提示词</th>
@@ -355,6 +417,14 @@ export default function HistoryPage() {
                         <td>
                           <span className={`badge${run.kind === "generate" ? " badge-info" : ""}`}>
                             {kindLabel(run.kind)}
+                          </span>
+                        </td>
+                        <td>
+                          <span
+                            className={`badge${run.source === "mcp" ? " badge-warn" : ""}`}
+                            title={run.source === "mcp" ? "agent 通过 MCP 令牌创建" : "工作台页面 / 接口创建"}
+                          >
+                            {sourceLabel(run.source)}
                           </span>
                         </td>
                         <td>

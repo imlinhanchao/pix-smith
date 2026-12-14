@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { absPath } from "./env";
-import { completeRun, createRun, getAsset } from "./db";
+import { completeRun, createRun, getAsset, type RunSource } from "./db";
 import { errorPayload, providerJson } from "./openai";
 import { runGeminiTask } from "./gemini-api";
 import { buildGeminiRequest, buildGenerateRequest, type GenerateParams, type GeneratePayload } from "./requests";
@@ -47,6 +47,8 @@ export interface StickerPackOptions {
   providerId?: string | null;
   /** 令牌授权集合（MCP 用）：null/undefined = 不限制 */
   allowedProviderIds?: string[] | null;
+  /** 记录来源：web（页面/接口）或 mcp（令牌调用），只影响历史记录的来源标记 */
+  source?: RunSource;
 }
 
 export interface StickerItem {
@@ -209,7 +211,13 @@ interface OneResult {
 
 async function generateOne(
   payload: GeneratePayload,
-  meta: { packId: string; expressionId: string; expressionLabel: string; role: "baseline" | "sticker" },
+  meta: {
+    packId: string;
+    expressionId: string;
+    expressionLabel: string;
+    role: "baseline" | "sticker";
+    source: RunSource;
+  },
   provider: ImageProvider,
 ): Promise<OneResult> {
   const runId = crypto.randomUUID();
@@ -240,6 +248,7 @@ async function generateOne(
   createRun({
     id: runId,
     kind: "generate",
+    source: meta.source,
     model: gemini ? payload.params.imageModel : payload.model,
     imageModel: payload.params.imageModel,
     prompt: payload.prompt,
@@ -362,6 +371,7 @@ export async function generateStickerPack(
         expressionId: "baseline",
         expressionLabel: "角色基准图",
         role: "baseline",
+        source: opts.source ?? "web",
       },
       provider,
     );
@@ -407,6 +417,7 @@ export async function generateStickerPack(
         expressionId: expr.id,
         expressionLabel: expr.label,
         role: "sticker",
+        source: opts.source ?? "web",
       },
       provider,
     );

@@ -5,11 +5,14 @@ import { ENV, absPath } from "./env";
 
 export type RunKind = "generate" | "analyze";
 export type RunStatus = "ok" | "error";
+/** 记录来源：web=工作台页面 / REST 接口，mcp=其他 agent 通过 MCP 令牌调用 */
+export type RunSource = "web" | "mcp";
 
 export interface RunRecord {
   id: string;
   kind: RunKind;
   status: RunStatus;
+  source: RunSource;
   model: string;
   image_model: string | null;
   prompt: string;
@@ -72,6 +75,7 @@ CREATE TABLE IF NOT EXISTS runs (
   id            TEXT PRIMARY KEY,
   kind          TEXT NOT NULL,
   status        TEXT NOT NULL,
+  source        TEXT NOT NULL DEFAULT 'web',
   model         TEXT NOT NULL DEFAULT '',
   image_model   TEXT,
   prompt        TEXT NOT NULL DEFAULT '',
@@ -144,17 +148,37 @@ function ensureColumn(db: DatabaseSync, table: string, column: string, ddl: stri
   }
 }
 
+/**
+ * 补列 + 建索引。dev 下 db.ts 热更新后 globalThis 里的连接还在，
+ * 所以不能只在「首次建连接」时跑迁移，模块重新加载后要再检查一次。
+ */
+function migrate(db: DatabaseSync): void {
+  // 令牌的供应商授权（NULL = 全部供应商）
+  ensureColumn(db, "api_tokens", "provider_ids", "provider_ids TEXT");
+  // 历史来源（web / mcp）：旧库补列，已经存在的记录一律按 web 处理
+  ensureColumn(db, "runs", "source", "source TEXT NOT NULL DEFAULT 'web'");
+  // 索引必须在补列之后建，否则旧库会因列不存在而报错
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_source ON runs(source, created_at DESC);`);
+}
+
+let migrated = false;
+
 export function getDb(): DatabaseSync {
-  if (!g.__studioDb) {
-    const dbFile = absPath(ENV.dbPath);
-    fs.mkdirSync(path.dirname(dbFile), { recursive: true });
-    fs.mkdirSync(absPath(ENV.imageDir), { recursive: true });
-    const db = new DatabaseSync(dbFile);
-    db.exec(SCHEMA);
-    // 令牌的供应商授权（NULL = 全部供应商）
-    ensureColumn(db, "api_tokens", "provider_ids", "provider_ids TEXT");
-    g.__studioDb = db;
+  if (g.__studioDb) {
+    if (!migrated) {
+      migrate(g.__studioDb);
+      migrated = true;
+    }
+    return g.__studioDb;
   }
+  const dbFile = absPath(ENV.dbPath);
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  fs.mkdirSync(absPath(ENV.imageDir), { recursive: true });
+  const db = new DatabaseSync(dbFile);
+  db.exec(SCHEMA);
+  migrate(db);
+  migrated = true;
+  g.__studioDb = db;
   return g.__studioDb;
 }
 
@@ -167,14 +191,16 @@ export function createRun(input: {
   imageModel?: string | null;
   prompt: string;
   request: unknown;
+  source?: RunSource;
 }): RunRecord {
   const db = getDb();
   db.prepare(
-    `INSERT INTO runs (id, kind, status, model, image_model, prompt, request_json, created_at)
-     VALUES (?, ?, 'ok', ?, ?, ?, ?, ?)`,
+    `INSERT INTO runs (id, kind, status, source, model, image_model, prompt, request_json, created_at)
+     VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?)`,
   ).run(
     input.id,
     input.kind,
+    input.source ?? "web",
     input.model,
     input.imageModel ?? null,
     input.prompt ?? "",
@@ -231,36 +257,50 @@ export function getRun(id: string): RunRecord | null {
   return row ?? null;
 }
 
-export function listRuns(opts: { kind?: RunKind; query?: string; limit?: number; offset?: number } = {}): RunRecord[] {
-  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-  const offset = Math.max(opts.offset ?? 0, 0);
-  const where: string[] = [];
-  const params: (string | number)[] = [];
-  if (opts.kind) {
-    where.push("kind = ?");
-    params.push(opts.kind);
-  }
-  if (opts.query) {
-    where.push("(prompt LIKE ? OR model LIKE ?)");
-    params.push(`%${opts.query}%`, `%${opts.query}%`);
-  }
-  const sql = `SELECT * FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
-  return getDb().prepare(sql).all(...params, limit, offset) as unknown as RunRecord[];
+export interface RunFilter {
+  kind?: RunKind;
+  status?: RunStatus;
+  source?: RunSource;
+  query?: string;
 }
 
-export function countRuns(opts: { kind?: RunKind; query?: string } = {}): number {
+/** 把筛选条件拼成 WHERE 子句（listRuns / countRuns 共用，避免两边条件写歪） */
+function buildRunWhere(opts: RunFilter): { sql: string; params: string[] } {
   const where: string[] = [];
-  const params: (string | number)[] = [];
+  const params: string[] = [];
   if (opts.kind) {
     where.push("kind = ?");
     params.push(opts.kind);
   }
-  if (opts.query) {
-    where.push("(prompt LIKE ? OR model LIKE ?)");
-    params.push(`%${opts.query}%`, `%${opts.query}%`);
+  if (opts.status) {
+    where.push("status = ?");
+    params.push(opts.status);
   }
+  if (opts.source) {
+    where.push("source = ?");
+    params.push(opts.source);
+  }
+  if (opts.query) {
+    const like = `%${opts.query}%`;
+    where.push("(prompt LIKE ? OR model LIKE ? OR image_model LIKE ? OR error_code LIKE ?)");
+    params.push(like, like, like, like);
+  }
+  return { sql: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
+}
+
+export function listRuns(opts: RunFilter & { limit?: number; offset?: number } = {}): RunRecord[] {
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const offset = Math.max(opts.offset ?? 0, 0);
+  const { sql, params } = buildRunWhere(opts);
+  return getDb()
+    .prepare(`SELECT * FROM runs ${sql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as unknown as RunRecord[];
+}
+
+export function countRuns(opts: RunFilter = {}): number {
+  const { sql, params } = buildRunWhere(opts);
   const row = getDb()
-    .prepare(`SELECT COUNT(*) AS n FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`)
+    .prepare(`SELECT COUNT(*) AS n FROM runs ${sql}`)
     .get(...params) as unknown as { n: number };
   return Number(row?.n ?? 0);
 }

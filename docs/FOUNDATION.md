@@ -136,14 +136,17 @@ src/lib/                           Lead       共享库（providers / capabiliti
 
 ### GET `/api/runs` —— 历史列表（B 用）
 
-查询参数：`kind=generate|analyze`、`q=关键词`、`limit`（≤100）、`offset`。
+查询参数：`kind=generate|analyze`、`source=web|mcp`（来源：网页 / MCP 令牌调用）、`status=ok|error`、
+`q=关键词`（匹配提示词、模型、图像模型或错误码）、`limit`（≤100）、`offset`。
 返回：
 
 ```json
 { "runs": [{ "id": "uuid", "kind": "generate", "status": "ok", "model": "gpt-6.2-astra", "imageModel": "gpt-image-2.6-sunburst",
+             "source": "web",
              "prompt": "…", "createdAt": "ISO", "finishedAt": "ISO", "estTokens": 1229, "estCostUsd": 0.0123,
              "errorCode": null, "thumb": "as_xxx", "assetCount": 2 }],
-  "total": 12, "limit": 30, "offset": 0 }
+  "total": 12, "limit": 30, "offset": 0,
+  "filters": { "kind": null, "source": "mcp", "status": null, "q": null } }
 ```
 
 `thumb` 是 asset id，可直接 `<img src={`/api/assets/${thumb}`} />`。
@@ -151,7 +154,7 @@ src/lib/                           Lead       共享库（providers / capabiliti
 ### GET `/api/runs/:id` —— 单条详情（B 用）
 
 ```json
-{ "run": { "id": "...", "kind": "generate", "status": "ok", "model": "...", "imageModel": "...", "prompt": "...",
+{ "run": { "id": "...", "kind": "generate", "status": "ok", "source": "web", "model": "...", "imageModel": "...", "prompt": "...",
            "createdAt": "ISO", "finishedAt": "ISO", "estTokens": null, "estCostUsd": null,
            "errorCode": null, "errorType": null, "requestId": null },
   "request": { "...": "入库前的请求 JSON，图片被替换成 asset://<assetId>" },

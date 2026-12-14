@@ -4,7 +4,18 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { completeRun, createRun, getAsset, listRuns, updateRunRequest, type RunKind } from "./db";
+import {
+  completeRun,
+  countRuns,
+  createRun,
+  getAsset,
+  listAssets,
+  listRuns,
+  updateRunRequest,
+  type RunKind,
+  type RunSource,
+  type RunStatus,
+} from "./db";
 import { errorPayload, providerJson } from "./openai";
 import {
   buildAnalyzeRequest,
@@ -292,12 +303,21 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "list_runs",
     title: "查看调用历史",
-    description: "列出本工作台最近的生成/分析记录（元数据，不含图片字节）。",
+    description:
+      "列出本工作台的生成/分析记录（元数据，不含图片字节），支持按来源（MCP / 网页）、类型、状态、关键词过滤与分页。每条带 assetIds，可再用 get_asset(asset_id) 取回图片。",
     inputSchema: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["generate", "analyze"], description: "只看某类记录" },
+        source: {
+          type: "string",
+          enum: ["web", "mcp"],
+          description: "只看某个来源：web=工作台页面/接口创建，mcp=通过 MCP 令牌（agent）创建",
+        },
+        status: { type: "string", enum: ["ok", "error"], description: "只看成功或失败的记录" },
+        q: { type: "string", description: "关键词，匹配提示词、模型 id 或错误码" },
         limit: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+        offset: { type: "integer", minimum: 0, default: 0, description: "分页偏移" },
       },
       additionalProperties: false,
     },
@@ -489,6 +509,7 @@ async function runGenerate(args: Record<string, unknown>, ctx: McpCallContext = 
   createRun({
     id: runId,
     kind: "generate",
+    source: "mcp",
     model: imagesMode ? payload.params.imageModel : payload.model,
     imageModel: payload.params.imageModel,
     prompt,
@@ -773,7 +794,15 @@ async function runAnalyze(args: Record<string, unknown>, ctx: McpCallContext = {
     return { content: [text(JSON.stringify({ error: p.message, code: p.code, type: p.type }, null, 2))], isError: true };
   }
   const runId = crypto.randomUUID();
-  createRun({ id: runId, kind: "analyze", model: payload.model, imageModel: null, prompt: payload.prompt, request: {} });
+  createRun({
+    id: runId,
+    kind: "analyze",
+    source: "mcp",
+    model: payload.model,
+    imageModel: null,
+    prompt: payload.prompt,
+    request: {},
+  });
   // 内联图片要落成 assets 行（有 run_id 外键），必须等 run 建好后再 sanitize
   let storedRequest: unknown = requestBody;
   try {
@@ -904,24 +933,42 @@ function runGetAsset(args: Record<string, unknown>): ToolResult {
 function runListRuns(args: Record<string, unknown>): ToolResult {
   const kindRaw = asString(args.kind);
   const kind: RunKind | undefined = kindRaw === "generate" || kindRaw === "analyze" ? kindRaw : undefined;
+  const sourceRaw = asString(args.source);
+  const source: RunSource | undefined = sourceRaw === "web" || sourceRaw === "mcp" ? sourceRaw : undefined;
+  const statusRaw = asString(args.status);
+  const status: RunStatus | undefined = statusRaw === "ok" || statusRaw === "error" ? statusRaw : undefined;
+  const q = asString(args.q);
   const limit = Math.min(Math.max(Number(args.limit ?? 10) || 10, 1), 50);
-  const runs = listRuns({ kind, limit });
+  const offset = Math.max(Number(args.offset ?? 0) || 0, 0);
+  const runs = listRuns({ kind, source, status, query: q, limit, offset });
+  const total = countRuns({ kind, source, status, query: q });
   return {
     content: [
       text(
         JSON.stringify(
-          runs.map((r) => ({
-            id: r.id,
-            kind: r.kind,
-            status: r.status,
-            model: r.model,
-            imageModel: r.image_model,
-            prompt: r.prompt,
-            createdAt: r.created_at,
-            tokens: r.est_tokens,
-            costUsd: r.est_cost_usd,
-            errorCode: r.error_code,
-          })),
+          {
+            total,
+            limit,
+            offset,
+            filters: { kind: kind ?? null, source: source ?? null, status: status ?? null, q: q ?? null },
+            runs: runs.map((r) => {
+              const assets = listAssets(r.id);
+              return {
+                id: r.id,
+                kind: r.kind,
+                status: r.status,
+                source: r.source,
+                model: r.model,
+                imageModel: r.image_model,
+                prompt: r.prompt,
+                createdAt: r.created_at,
+                tokens: r.est_tokens,
+                costUsd: r.est_cost_usd,
+                errorCode: r.error_code,
+                assetIds: assets.map((a) => a.id),
+              };
+            }),
+          },
           null,
           2,
         ),
@@ -944,6 +991,7 @@ async function runMemeStickerSkill(
   let result: Awaited<ReturnType<typeof generateMemeStickerPack>>;
   try {
     result = await generateMemeStickerPack({
+      source: "mcp",
       character,
       stylePrompt: style.prompt,
       theme: asString(args.theme) ?? "",
@@ -1030,6 +1078,7 @@ async function runStickerPack(args: Record<string, unknown>, ctx: McpCallContext
   let result: Awaited<ReturnType<typeof generateStickerPack>>;
   try {
     result = await generateStickerPack({
+      source: "mcp",
       character,
       styleId,
       expressions,
@@ -1127,7 +1176,7 @@ function initializeResult(params: unknown): unknown {
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
     instructions:
-      "OpenAI 图像与视觉工作台。generate_image 生成或编辑图片（返回图片本身）；analyze_image 看图回答问题；estimate_vision_tokens 离线预估视觉 token；list_models 列出当前令牌可用（受授权范围限制）的供应商与模型；get_asset 取回历史图片；list_runs 查看调用历史。生成前建议先 list_models 查看 providers（含 id、协议、在线状态、模型），再用 generate_image 的 provider 参数选择；不传 provider 时按授权集合里第一个在线供应商执行。所有调用都会记录到本工作台的历史里。",
+      "OpenAI 图像与视觉工作台。generate_image 生成或编辑图片（返回图片本身）；analyze_image 看图回答问题；estimate_vision_tokens 离线预估视觉 token；list_models 列出当前令牌可用（受授权范围限制）的供应商与模型；get_asset 取回历史图片；list_runs 查看调用历史（可按 source=web/mcp、kind、status、q 关键词过滤并分页，记录的 assetIds 可再交给 get_asset）。生成前建议先 list_models 查看 providers（含 id、协议、在线状态、模型），再用 generate_image 的 provider 参数选择；不传 provider 时按授权集合里第一个在线供应商执行。所有 MCP 调用同样会记入本工作台历史，来源标记为 mcp。",
   };
 }
 

@@ -10,6 +10,7 @@ import {
   kindLabel,
   prettyJson,
   redirectIfUnauthorized,
+  sourceLabel,
   statusLabel,
   type RunAsset,
   type RunDetailData,
@@ -293,6 +294,9 @@ export default function RunDetail({
                   {statusLabel(run.status)}
                 </span>
                 <span className="badge badge-info">{kindLabel(run.kind)}</span>
+                <span className={`badge${run.source === "mcp" ? " badge-warn" : ""}`}>
+                  来源：{sourceLabel(run.source)}
+                </span>
                 {run.errorCode ? <span className="badge badge-danger">{run.errorCode}</span> : null}
                 <span className="spacer" />
                 {run.kind === "generate" ? (
@@ -314,6 +318,11 @@ export default function RunDetail({
             <dl className="kv">
               <dt>记录 id</dt>
               <dd className="mono tiny">{run.id}</dd>
+              <dt>来源</dt>
+              <dd>
+                {sourceLabel(run.source)}
+                {run.source === "mcp" ? <span className="tiny muted"> · agent 通过 MCP 令牌调用</span> : null}
+              </dd>
               <dt>模型</dt>
               <dd className="mono tiny">{run.model || "—"}</dd>
               {run.imageModel ? (

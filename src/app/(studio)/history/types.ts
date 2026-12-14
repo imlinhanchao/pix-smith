@@ -5,11 +5,13 @@
 
 export type RunKind = "generate" | "analyze";
 export type RunStatus = "ok" | "error";
+export type RunSource = "web" | "mcp";
 
 export interface RunListItem {
   id: string;
   kind: RunKind;
   status: RunStatus;
+  source: RunSource;
   model: string;
   imageModel: string | null;
   prompt: string;
@@ -41,6 +43,7 @@ export interface RunDetailRun {
   id: string;
   kind: RunKind;
   status: RunStatus;
+  source: RunSource;
   model: string;
   imageModel: string | null;
   prompt: string;
@@ -104,6 +107,12 @@ export function statusLabel(status: string): string {
   if (status === "ok") return "成功";
   if (status === "error") return "失败";
   return status || "—";
+}
+
+export function sourceLabel(source: string): string {
+  if (source === "mcp") return "MCP";
+  if (source === "web") return "网页";
+  return source || "—";
 }
 
 /** 安全地格式化成 JSON 文本（循环引用/不可序列化时退化为字符串） */

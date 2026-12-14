@@ -31,6 +31,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
       id: run.id,
       kind: run.kind,
       status: run.status,
+      source: run.source,
       model: run.model,
       imageModel: run.image_model,
       prompt: run.prompt,

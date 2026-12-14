@@ -138,7 +138,21 @@ curl -s -X POST http://127.0.0.1:3100/api/mcp -H "Authorization: Bearer $MCP_TOK
 
 ### `list_runs` —— 查看调用历史
 
-参数 `kind`（`generate`/`analyze`）、`limit`（1–50）。返回元数据数组。
+参数：
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | enum | `generate` / `analyze` |
+| `source` | enum | `web`（工作台页面 / 接口创建）或 `mcp`（通过令牌的 agent 调用） |
+| `status` | enum | `ok` / `error` |
+| `q` | string | 关键词，匹配提示词、模型 id 或错误码 |
+| `limit` | int | 1–50，默认 10 |
+| `offset` | int | 分页偏移，默认 0 |
+
+返回 `{ total, limit, offset, filters, runs[] }`。`runs[]` 每条包含 `id`、`kind`、`status`、`source`、`model`、
+`imageModel`、`prompt`、`createdAt`、`tokens`、`costUsd`、`errorCode`、`assetIds`；`assetIds` 可直接交给
+`get_asset` 取图。**通过 MCP 生成/分析/表情包的记录同样会写进历史**（`source=mcp`），网页端 `/history`
+可按来源过滤。
 
 ## 3. 客户端配置
 

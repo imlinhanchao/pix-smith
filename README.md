@@ -63,7 +63,7 @@
 | 视觉分析 | URL / Base64 data URL / Files API `file_id` 三种输入，1–4 张图，`detail` 按模型能力禁用，返回回答、usage、视觉 token 预估明细 |
 | Token / 费用估算 | 两套公式逐步展开（像素上限 → patch → 预算缩放 → 硬上限 → 模型系数），费用按可编辑单价折算 |
 | 表情包工坊 | 逐张生成（透明 PNG / GIF 动图）或 MemeSticker 技能（12 张 512 透明 PNG），支持批量自定义风格与表情标签、整包 ZIP |
-| 历史记录 | SQLite 全量记录，筛选/搜索/分页、请求与响应 JSON、页内大图灯箱、单条与整包 ZIP 下载 |
+| 历史记录 | SQLite 全量记录（网页与 MCP 调用都在，按来源/类型/状态筛选 + 关键词搜索/分页）、请求与响应 JSON、页内大图灯箱、单条与整包 ZIP 下载 |
 | MCP 服务 | 7 个工具：`generate_image`、`generate_sticker_pack`、`analyze_image`、`estimate_vision_tokens`、`list_models`、`get_asset`、`list_runs`；**令牌可限定可用供应商**（`/tokens` 创建时勾选），agent 用 `list_models` 查询授权内的供应商与模型、再用 `provider` 选择 |
 | 登录鉴权 | 单账号（`.env`）、HMAC 签名 httpOnly cookie、登录失败节流、API 401 JSON |
 
@@ -156,7 +156,7 @@ npm run pack:release        # 产物在 dist/，同时生成 tar.gz 与 zip
 | 登录账号 / 会话 / 存储路径 | `.env` | 改文件后重启 |
 | 供应商（名称、协议、base、**API Key**、模型、启用、排序） | SQLite `providers` 表 | `/providers` 页面，改完立即生效 |
 | MCP 令牌（只存 SHA-256 哈希） | SQLite `api_tokens` 表 | `/tokens` 页面创建/吊销 |
-| 生成历史、请求参数、响应 JSON、用量 | SQLite `runs` 表 | 页面自动写入；`/history` 查看/回放 |
+| 生成历史、请求参数、响应 JSON、用量、来源（web/mcp） | SQLite `runs` 表 | 页面与 MCP 自动写入；`/history` 查看/回放 |
 | 图片文件 | `data/images/`，元数据在 `assets` 表 | 自动落盘 |
 | 右上角当前供应商、费用单价 | 浏览器 localStorage | header 下拉 / 生成页「费用单价」面板 |
 
